@@ -30,6 +30,7 @@ import org.apache.fluss.lake.lakestorage.LakeCatalog;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.MergeEngineType;
+import org.apache.fluss.metadata.PartitionState;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableChange;
@@ -881,13 +882,13 @@ class AlterBucketNumTest {
         PartitionRegistration registration =
                 zookeeperClient.getPartition(tablePath, partitionName).get();
         zookeeperClient.updatePartitionRegistration(
-                tablePath, partitionName, registration.withFrozen());
+                tablePath, partitionName, registration.advanceTo(PartitionState.FREEZING));
 
         alterBucketNum(metadataManager, tablePath, 8);
 
         PartitionRegistration updated =
                 zookeeperClient.getPartition(tablePath, partitionName).get();
-        assertThat(updated.isFrozen()).isTrue();
+        assertThat(updated.getPartitionState()).isEqualTo(PartitionState.FREEZING);
         assertThat(updated.getBucketCount()).isEqualTo(4);
     }
 

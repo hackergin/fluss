@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.coordinator;
 
+import org.apache.fluss.metadata.PartitionState;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
@@ -58,38 +59,15 @@ import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.function.FunctionUtils.uncheckedFunction;
 
 /**
- * Drops expired lake-enabled partitions after their logs have been tiered.
- *
- * <pre>
- * Retention selects an expired partition
- *     |
- *     v
- * Persist the freeze in ZooKeeper
- *     |
- *     v
- * Freeze writes on each bucket leader and record its log end offset
- *     |
- *     v
- * Wait until committed lake offsets cover every positive frozen log end offset
- *     |
- *     v
- * Drop the partition
- * </pre>
- *
- * <p>The coordinator tracks acknowledgements for the current leader and ISR state of each bucket. A
- * change in that state requires a new acknowledgement.
- *
- * <p>On restart, the coordinator resumes pending drops from the persisted freezes.
- *
- * <p>Lake offsets are read asynchronously on demand and on commit notifications, with periodic
- * checks as a fallback.
+ * Freezes writes on bucket leaders and tracks lake progress. A leader or ISR change invalidates
+ * that bucket's acknowledgement. After a restart, the coordinator resumes unfinished freezes from
+ * ZooKeeper. A later retention scan decides whether a fully tiered partition can be deleted.
  */
 @NotThreadSafe
-public class LakeEnabledPartitionDropManager implements AutoCloseable {
-    private static final Logger LOG =
-            LoggerFactory.getLogger(LakeEnabledPartitionDropManager.class);
-    // How often to revisit pending drops and how long to wait after a failed freeze request.
-    private static final long PARTITION_DROP_RETRY_INTERVAL_MS = 30_000;
+public class PartitionFreezeManager implements AutoCloseable {
+    private static final Logger LOG = LoggerFactory.getLogger(PartitionFreezeManager.class);
+    // How often to revisit pending freezes and how long to wait after a failed freeze request.
+    private static final long FREEZE_RETRY_INTERVAL_MS = 30_000;
     // Wait this long after a lake offset read request before polling ZooKeeper again.
     private static final long LAKE_OFFSET_POLL_INTERVAL_MS = 600_000;
     // Count freeze requests by bucket across all tablet servers in the batch.
@@ -103,13 +81,13 @@ public class LakeEnabledPartitionDropManager implements AutoCloseable {
     private final Clock clock;
     private final Executor ioExecutor;
     private final CoordinatorRequestBatch requestBatch;
-    private final Map<Long, PendingPartitionDrops> pendingDrops = new LinkedHashMap<>();
-    private ScheduledFuture<?> partitionDropSchedule;
+    private final Map<Long, TableFreezes> pendingFreezes = new LinkedHashMap<>();
+    private ScheduledFuture<?> freezeSchedule;
     private long nextFreezeRequestId;
     private volatile boolean closed;
 
     /** Creates a coordinator using the existing role request batch and shared scheduler. */
-    public LakeEnabledPartitionDropManager(
+    public PartitionFreezeManager(
             MetadataManager metadataManager,
             ZooKeeperClient zkClient,
             CoordinatorChannelManager channelManager,
@@ -131,18 +109,18 @@ public class LakeEnabledPartitionDropManager implements AutoCloseable {
 
     /** Starts retries for unfinished tasks on the coordinator event thread. */
     public void startup() {
-        partitionDropSchedule =
+        freezeSchedule =
                 scheduler.schedule(
-                        "lake-enabled-partition-drop",
-                        () -> enqueue(this::processPendingPartitionDrops),
+                        "partition-freeze",
+                        () -> enqueue(this::processPendingFreezes),
                         0,
-                        PARTITION_DROP_RETRY_INTERVAL_MS);
+                        FREEZE_RETRY_INTERVAL_MS);
     }
 
-    /** Requests deletion of an expired partition once its data has been tiered. */
+    /** Freezes an expired partition, or deletes it if this scan finds it fully tiered. */
     public void requestDrop(TablePath tablePath, long tableId, String partitionName) {
         PhysicalTablePath path = PhysicalTablePath.of(tablePath, partitionName);
-        enqueue(() -> beginFreeze(path, tableId));
+        enqueue(() -> handleExpiredPartition(path, tableId));
     }
 
     private void enqueue(Runnable action) {
@@ -156,7 +134,7 @@ public class LakeEnabledPartitionDropManager implements AutoCloseable {
         }
     }
 
-    private void beginFreeze(PhysicalTablePath path, long tableId) {
+    private void handleExpiredPartition(PhysicalTablePath path, long tableId) {
         if (closed || HISTORICAL_PARTITION_VALUE.equals(path.getPartitionName())) {
             return;
         }
@@ -165,33 +143,49 @@ public class LakeEnabledPartitionDropManager implements AutoCloseable {
             return;
         }
         TablePartition partition = new TablePartition(tableId, partitionId);
-        PendingPartitionDrops table = pendingDrops.get(tableId);
+        TableFreezes table = pendingFreezes.get(tableId);
         if (table != null && table.partitions.containsKey(partition)) {
             return;
         }
-        Optional<PartitionRegistration> stored;
         try {
-            stored =
-                    metadataManager.markPartitionFrozen(
-                            path.getTablePath(), path.getPartitionName(), partition);
+            Optional<PartitionRegistration> stored = persistFreeze(path, partition);
+            if (!stored.isPresent()) {
+                // Retention may have raced with partition removal or replacement.
+                return;
+            }
+            if (stored.get().isFullyTiered()) {
+                TableInfo tableInfo = context.getTableInfoById(tableId);
+                if (tableInfo != null) {
+                    metadataManager.dropFrozenPartition(
+                            tableInfo, path.getPartitionName(), partitionId);
+                }
+            } else {
+                startFreeze(path, stored.get());
+            }
         } catch (Exception e) {
-            LOG.warn("Failed to freeze partition {} for retention.", path, e);
-            return;
+            LOG.warn("Failed to process expired partition {}.", path, e);
         }
-        if (stored.isPresent()) {
-            PartitionRegistration registration = stored.get();
-            registerFrozenPartition(path, registration);
+    }
+
+    private Optional<PartitionRegistration> persistFreeze(
+            PhysicalTablePath path, TablePartition partition) {
+        return metadataManager.advancePartitionState(
+                path.getTablePath(), path.getPartitionName(), partition, PartitionState.FREEZING);
+    }
+
+    private void startFreeze(PhysicalTablePath path, PartitionRegistration registration) {
+        if (registerFrozenPartition(path, registration)) {
             processFrozenPartitions(Collections.singletonList(registration.toTablePartition()));
         }
     }
 
     /** Retries unfinished work and sends bounded batches independently of retention discovery. */
-    void processPendingPartitionDrops() {
+    void processPendingFreezes() {
         if (closed) {
             return;
         }
         List<TablePartition> partitions = new ArrayList<>();
-        for (PendingPartitionDrops table : pendingDrops.values()) {
+        for (TableFreezes table : pendingFreezes.values()) {
             partitions.addAll(table.partitions.keySet());
         }
         processFrozenPartitions(partitions);
@@ -209,21 +203,21 @@ public class LakeEnabledPartitionDropManager implements AutoCloseable {
         // Both callers pass registered partitions on the coordinator event thread.
         for (TablePartition partition : partitions) {
             long tableId = partition.getTableId();
-            PendingPartitionDrops table = pendingDrops.get(tableId);
+            TableFreezes table = pendingFreezes.get(tableId);
             if (!context.containsPartitionId(partition.getPartitionId())
                     || context.isPartitionQueuedForDeletion(partition)) {
                 // An explicit drop can start while retention is waiting for lake tiering.
-                removePendingDrop(partition, table);
+                removeFreeze(partition, table);
                 continue;
             }
             // Updating a LinkedHashMap entry keeps its position. Reinsert at the end so other
             // tables and partitions get a turn when the batch fills up.
-            PendingPartitionDrop pendingDrop = table.partitions.remove(partition);
-            table.partitions.put(partition, pendingDrop);
-            pendingDrops.remove(tableId);
-            pendingDrops.put(tableId, table);
+            PendingFreeze freeze = table.partitions.remove(partition);
+            table.partitions.put(partition, freeze);
+            pendingFreezes.remove(tableId);
+            pendingFreezes.put(tableId, table);
             try {
-                if (tryDropPartition(partition, table, pendingDrop)) {
+                if (tryCompleteFreeze(partition, table, freeze)) {
                     continue;
                 }
                 for (Integer bucketId : context.getPartitionAssignment(partition).keySet()) {
@@ -232,19 +226,19 @@ public class LakeEnabledPartitionDropManager implements AutoCloseable {
                                     partition.getTableId(), partition.getPartitionId(), bucketId);
                     LeaderAndIsr leaderAndIsr = context.getBucketLeaderAndIsr(bucket).orElse(null);
                     if (leaderAndIsr == null || !liveServers.contains(leaderAndIsr.leader())) {
-                        pendingDrop.freezeAttempts.remove(bucketId);
+                        freeze.freezeAttempts.remove(bucketId);
                         continue;
                     }
-                    FreezeAttempt attempt = pendingDrop.freezeAttempts.get(bucketId);
+                    FreezeAttempt attempt = freeze.freezeAttempts.get(bucketId);
                     // A leader or epoch change needs a new freeze request. Otherwise, wait for the
                     // in-flight request or its retry deadline, and keep any acknowledged freeze.
                     if (attempt != null && attempt.shouldSkipFreezeRequest(leaderAndIsr, now)) {
                         // Recheck durable lake progress even if no tiering notification arrives.
-                        if (attempt.frozenLogEndOffset != null
+                        if (isLakeEnabled(tableId)
+                                && attempt.frozenLogEndOffset != null
                                 && now >= table.nextLakeOffsetPollAt
                                 && table.lakeOffsetsRead.isDone()
-                                && !attempt.isCoveredBy(
-                                        leaderAndIsr, table.getLakeOffset(bucket))) {
+                                && !attempt.isCoveredBy(table.getLakeOffset(bucket))) {
                             requestLakeOffsets(tableId, table);
                         }
                         continue;
@@ -255,16 +249,15 @@ public class LakeEnabledPartitionDropManager implements AutoCloseable {
                     }
                     long requestId = ++nextFreezeRequestId;
                     requestBatch.addPartitionFreezeRequest(
-                            pendingDrop.path, bucket, leaderAndIsr, requestId);
-                    pendingDrop.freezeAttempts.put(
-                            bucketId, new FreezeAttempt(leaderAndIsr, requestId));
+                            freeze.path, bucket, leaderAndIsr, requestId);
+                    freeze.freezeAttempts.put(bucketId, new FreezeAttempt(leaderAndIsr, requestId));
                     // Keep the batch bounded and leave the remaining buckets for the next pass.
                     if (++queuedBuckets == MAX_BUCKETS_PER_FREEZE_BATCH) {
                         break;
                     }
                 }
             } catch (Exception e) {
-                LOG.warn("Failed to process frozen partition {}.", pendingDrop.path, e);
+                LOG.warn("Failed to process frozen partition {}.", freeze.path, e);
             }
             if (queuedBuckets == MAX_BUCKETS_PER_FREEZE_BATCH) {
                 break;
@@ -277,7 +270,7 @@ public class LakeEnabledPartitionDropManager implements AutoCloseable {
 
     /** Matches each reply to its pending freeze request. */
     void onResponse(NotifyLeaderAndIsrResponseReceivedEvent event) {
-        if (closed || pendingDrops.isEmpty()) {
+        if (closed || pendingFreezes.isEmpty()) {
             return;
         }
         Map<TableBucket, NotifyLeaderAndIsrResultForBucket> results = new HashMap<>();
@@ -292,13 +285,12 @@ public class LakeEnabledPartitionDropManager implements AutoCloseable {
                 continue;
             }
             TablePartition partition = new TablePartition(bucket.getTableId(), partitionId);
-            PendingPartitionDrops table = pendingDrops.get(bucket.getTableId());
-            PendingPartitionDrop pendingDrop =
-                    table == null ? null : table.partitions.get(partition);
-            if (pendingDrop == null) {
+            TableFreezes table = pendingFreezes.get(bucket.getTableId());
+            PendingFreeze freeze = table == null ? null : table.partitions.get(partition);
+            if (freeze == null) {
                 continue;
             }
-            FreezeAttempt attempt = pendingDrop.freezeAttempts.get(bucket.getBucket());
+            FreezeAttempt attempt = freeze.freezeAttempts.get(bucket.getBucket());
             if (attempt == null || !freezeRequestId.equals(attempt.pendingRequestId)) {
                 continue;
             }
@@ -308,28 +300,24 @@ public class LakeEnabledPartitionDropManager implements AutoCloseable {
             if (attempt.frozenLogEndOffset == null) {
                 continue;
             }
-            // A non-empty frozen bucket needs lake coverage. Share the table's read across buckets.
-            if (attempt.frozenLogEndOffset > 0 && table.needsLakeOffsets()) {
-                requestLakeOffsets(partition.getTableId(), table);
-            }
-            tryDropPartition(partition, table, pendingDrop);
+            tryCompleteFreeze(partition, table, freeze);
         }
     }
 
-    /** Refreshes the durable lake progress of tables with partitions pending deletion. */
+    /** Refreshes the durable lake progress of tables with frozen partitions awaiting tiering. */
     void onLakeSnapshotCommit(Set<Long> tableIds) {
         if (closed) {
             return;
         }
         for (long tableId : tableIds) {
-            PendingPartitionDrops table = pendingDrops.get(tableId);
-            if (table != null) {
+            TableFreezes table = pendingFreezes.get(tableId);
+            if (table != null && !table.partitions.isEmpty() && isLakeEnabled(tableId)) {
                 requestLakeOffsets(tableId, table);
             }
         }
     }
 
-    private void requestLakeOffsets(long tableId, PendingPartitionDrops table) {
+    private void requestLakeOffsets(long tableId, TableFreezes table) {
         table.nextLakeOffsetPollAt = clock.milliseconds() + LAKE_OFFSET_POLL_INTERVAL_MS;
         // Apply reads in order so an older snapshot cannot replace newer offsets.
         table.lakeOffsetsRead =
@@ -360,83 +348,127 @@ public class LakeEnabledPartitionDropManager implements AutoCloseable {
     }
 
     private void handleLakeOffsetsReadResult(
-            long tableId, PendingPartitionDrops table, Map<TableBucket, Long> offsets) {
-        if (closed || pendingDrops.get(tableId) != table) {
+            long tableId, TableFreezes table, Map<TableBucket, Long> offsets) {
+        if (closed || pendingFreezes.get(tableId) != table) {
             return;
         }
         table.lakeOffsets = offsets;
         for (TablePartition partition : new ArrayList<>(table.partitions.keySet())) {
-            tryDropPartition(partition, table, table.partitions.get(partition));
+            tryCompleteFreeze(partition, table, table.partitions.get(partition));
         }
     }
 
-    private boolean tryDropPartition(
-            TablePartition partition,
-            PendingPartitionDrops table,
-            PendingPartitionDrop pendingDrop) {
+    private boolean tryCompleteFreeze(
+            TablePartition partition, TableFreezes table, PendingFreeze freeze) {
         Set<Integer> buckets = context.getPartitionAssignment(partition).keySet();
-        if (buckets.isEmpty()) {
+        Integer expected = context.getPartitionBucketCount(partition);
+        if (buckets.isEmpty() || expected == null || buckets.size() != expected) {
             return false;
         }
         long tableId = partition.getTableId();
+        boolean lakeEnabled = isLakeEnabled(tableId);
         for (Integer bucketId : buckets) {
             TableBucket bucket = new TableBucket(tableId, partition.getPartitionId(), bucketId);
-            FreezeAttempt attempt = pendingDrop.freezeAttempts.get(bucketId);
+            FreezeAttempt attempt = freeze.freezeAttempts.get(bucketId);
             LeaderAndIsr leaderAndIsr = context.getBucketLeaderAndIsr(bucket).orElse(null);
-            if (attempt == null
-                    || !attempt.isCoveredBy(leaderAndIsr, table.getLakeOffset(bucket))) {
+            if (attempt == null || !attempt.isAcknowledgedBy(leaderAndIsr)) {
                 return false;
             }
         }
         try {
-            TableInfo tableInfo = context.getTableInfoById(tableId);
-            if (tableInfo != null
-                    && metadataManager.dropFrozenPartition(
-                            tableInfo,
-                            pendingDrop.path.getPartitionName(),
-                            partition.getPartitionId())) {
-                removePendingDrop(partition, table);
-                LOG.info(
-                        "Deleted frozen partition {} after lake tiering completed.",
-                        pendingDrop.path);
+            if (freeze.state == PartitionState.FREEZING) {
+                Optional<PartitionRegistration> stored =
+                        metadataManager.advancePartitionState(
+                                freeze.path.getTablePath(),
+                                freeze.path.getPartitionName(),
+                                partition,
+                                PartitionState.FROZEN);
+                if (!stored.isPresent()) {
+                    removeFreeze(partition, table);
+                    return true;
+                }
+                freeze.state = stored.get().getPartitionState();
+                if (!lakeEnabled) {
+                    removeFreeze(partition, table);
+                    return true;
+                }
+                if (table.needsLakeOffsets()
+                        && freeze.freezeAttempts.values().stream()
+                                .anyMatch(
+                                        a ->
+                                                a.frozenLogEndOffset != null
+                                                        && a.frozenLogEndOffset > 0)) {
+                    requestLakeOffsets(tableId, table);
+                }
+            }
+            if (!lakeEnabled) {
+                removeFreeze(partition, table);
                 return true;
             }
+            for (Integer bucketId : buckets) {
+                TableBucket bucket = new TableBucket(tableId, partition.getPartitionId(), bucketId);
+                FreezeAttempt attempt = freeze.freezeAttempts.get(bucketId);
+                if (!attempt.isCoveredBy(table.getLakeOffset(bucket))) {
+                    return false;
+                }
+            }
+            metadataManager.advancePartitionState(
+                    freeze.path.getTablePath(),
+                    freeze.path.getPartitionName(),
+                    partition,
+                    PartitionState.FULLY_TIERED);
+            removeFreeze(partition, table);
+            return true;
         } catch (Exception e) {
-            LOG.warn("Failed to delete frozen partition {}.", pendingDrop.path, e);
+            LOG.warn("Failed to complete freeze or tiering for partition {}.", freeze.path, e);
         }
         return false;
     }
 
-    private void removePendingDrop(TablePartition partition, PendingPartitionDrops table) {
+    private boolean isLakeEnabled(long tableId) {
+        TableInfo tableInfo = context.getTableInfoById(tableId);
+        return tableInfo != null && tableInfo.getTableConfig().isDataLakeEnabled();
+    }
+
+    private void removeFreeze(TablePartition partition, TableFreezes table) {
         table.partitions.remove(partition);
         if (table.partitions.isEmpty()) {
-            pendingDrops.remove(partition.getTableId());
+            pendingFreezes.remove(partition.getTableId());
         }
     }
 
-    /** Registers a freeze already persisted in ZooKeeper, including during coordinator startup. */
-    void registerFrozenPartition(PhysicalTablePath path, PartitionRegistration partition) {
+    /** Restores the write fence and returns whether any work remains for this partition. */
+    boolean registerFrozenPartition(PhysicalTablePath path, PartitionRegistration partition) {
         if (!HISTORICAL_PARTITION_VALUE.equals(path.getPartitionName())) {
             context.markPartitionFrozen(partition.getPartitionId());
-            pendingDrops
-                    .computeIfAbsent(partition.getTableId(), ignored -> new PendingPartitionDrops())
-                    .partitions
-                    .computeIfAbsent(
-                            partition.toTablePartition(),
-                            ignored -> new PendingPartitionDrop(path));
+            PartitionState state = partition.getPartitionState();
+            if (state == PartitionState.FULLY_TIERED
+                    || (state == PartitionState.FROZEN && !isLakeEnabled(partition.getTableId()))) {
+                return false;
+            }
+            PendingFreeze freeze =
+                    pendingFreezes
+                            .computeIfAbsent(partition.getTableId(), ignored -> new TableFreezes())
+                            .partitions
+                            .computeIfAbsent(
+                                    partition.toTablePartition(),
+                                    ignored -> new PendingFreeze(path, state));
+            freeze.state = state;
+            return true;
         }
+        return false;
     }
 
     @Override
     public void close() {
         closed = true;
-        if (partitionDropSchedule != null) {
-            partitionDropSchedule.cancel(false);
+        if (freezeSchedule != null) {
+            freezeSchedule.cancel(false);
         }
     }
 
-    private static final class PendingPartitionDrops {
-        private final Map<TablePartition, PendingPartitionDrop> partitions = new LinkedHashMap<>();
+    private static final class TableFreezes {
+        private final Map<TablePartition, PendingFreeze> partitions = new LinkedHashMap<>();
         // An empty map is a successful read with no committed offsets.
         private @Nullable Map<TableBucket, Long> lakeOffsets;
         private CompletableFuture<Map<TableBucket, Long>> lakeOffsetsRead = completedFuture(null);
@@ -454,13 +486,15 @@ public class LakeEnabledPartitionDropManager implements AutoCloseable {
         }
     }
 
-    private static final class PendingPartitionDrop {
+    private static final class PendingFreeze {
         private final PhysicalTablePath path;
+        private PartitionState state;
         // The latest attempt per bucket ID, used to match freeze replies and check lake coverage.
         private final Map<Integer, FreezeAttempt> freezeAttempts = new HashMap<>();
 
-        private PendingPartitionDrop(PhysicalTablePath path) {
+        private PendingFreeze(PhysicalTablePath path, PartitionState state) {
             this.path = path;
+            this.state = state;
         }
     }
 
@@ -482,7 +516,7 @@ public class LakeEnabledPartitionDropManager implements AutoCloseable {
         private void onResponse(@Nullable Long offset, long now) {
             pendingRequestId = null;
             if (offset == null || offset < 0) {
-                retryAt = now + PARTITION_DROP_RETRY_INTERVAL_MS;
+                retryAt = now + FREEZE_RETRY_INTERVAL_MS;
             } else {
                 frozenLogEndOffset = offset;
             }
@@ -493,9 +527,12 @@ public class LakeEnabledPartitionDropManager implements AutoCloseable {
                     && (pendingRequestId != null || frozenLogEndOffset != null || now < retryAt);
         }
 
-        private boolean isCoveredBy(@Nullable LeaderAndIsr current, @Nullable Long lakeOffset) {
+        private boolean isAcknowledgedBy(@Nullable LeaderAndIsr current) {
+            return frozenLogEndOffset != null && leaderAndIsr.equals(current);
+        }
+
+        private boolean isCoveredBy(@Nullable Long lakeOffset) {
             return frozenLogEndOffset != null
-                    && leaderAndIsr.equals(current)
                     && (frozenLogEndOffset == 0
                             || (lakeOffset != null && frozenLogEndOffset <= lakeOffset));
         }

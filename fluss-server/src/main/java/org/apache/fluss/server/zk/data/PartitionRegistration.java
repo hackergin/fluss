@@ -18,6 +18,7 @@
 package org.apache.fluss.server.zk.data;
 
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.metadata.PartitionState;
 import org.apache.fluss.metadata.TablePartition;
 
 import javax.annotation.Nullable;
@@ -52,15 +53,15 @@ public class PartitionRegistration {
      */
     private final @Nullable Integer bucketCount;
 
-    /** Whether writes to the partition have been permanently frozen. */
-    private final boolean frozen;
+    private final PartitionState state;
 
+    /** Creates an active partition registration. */
     public PartitionRegistration(
             long tableId,
             long partitionId,
             @Nullable String remoteDataDir,
             @Nullable Integer bucketCount) {
-        this(tableId, partitionId, remoteDataDir, bucketCount, false);
+        this(tableId, partitionId, remoteDataDir, bucketCount, PartitionState.ACTIVE);
     }
 
     PartitionRegistration(
@@ -68,12 +69,12 @@ public class PartitionRegistration {
             long partitionId,
             @Nullable String remoteDataDir,
             @Nullable Integer bucketCount,
-            boolean frozen) {
+            PartitionState state) {
         this.tableId = tableId;
         this.partitionId = partitionId;
         this.remoteDataDir = remoteDataDir;
         this.bucketCount = bucketCount;
-        this.frozen = frozen;
+        this.state = state;
     }
 
     public long getTableId() {
@@ -124,8 +125,24 @@ public class PartitionRegistration {
                         + "; the ALTER bucket.num backfill invariant was broken.");
     }
 
+    /** Returns the persisted lifecycle state of this physical partition. */
+    public PartitionState getPartitionState() {
+        return state;
+    }
+
+    /** Leaders must fence writes even while the freeze is still propagating. */
+    public boolean isFreezeRequested() {
+        return state != PartitionState.ACTIVE;
+    }
+
+    /** Returns whether all bucket leaders have confirmed the write fence. */
     public boolean isFrozen() {
-        return frozen;
+        return state.isFrozen();
+    }
+
+    /** Returns whether all frozen data has been committed to the lake. */
+    public boolean isFullyTiered() {
+        return state == PartitionState.FULLY_TIERED;
     }
 
     public TablePartition toTablePartition() {
@@ -141,14 +158,23 @@ public class PartitionRegistration {
      * @return a new registration with the given remote data directory
      */
     public PartitionRegistration newRemoteDataDir(String remoteDataDir) {
-        return new PartitionRegistration(tableId, partitionId, remoteDataDir, bucketCount, frozen);
+        return new PartitionRegistration(tableId, partitionId, remoteDataDir, bucketCount, state);
     }
 
-    /** Returns a new registration whose partition is permanently frozen. */
-    public PartitionRegistration withFrozen() {
-        return frozen
-                ? this
-                : new PartitionRegistration(tableId, partitionId, remoteDataDir, bucketCount, true);
+    /** Backfills the bucket count without changing the partition state. */
+    public PartitionRegistration withBucketCount(int bucketCount) {
+        return new PartitionRegistration(tableId, partitionId, remoteDataDir, bucketCount, state);
+    }
+
+    /** Advances monotonically through ACTIVE -> FREEZING -> FROZEN -> FULLY_TIERED. */
+    public PartitionRegistration advanceTo(PartitionState target) {
+        if ((target == PartitionState.FREEZING && state == PartitionState.ACTIVE)
+                || (target == PartitionState.FROZEN && state == PartitionState.FREEZING)
+                || (target == PartitionState.FULLY_TIERED && state == PartitionState.FROZEN)) {
+            return new PartitionRegistration(
+                    tableId, partitionId, remoteDataDir, bucketCount, target);
+        }
+        return this;
     }
 
     @Override
@@ -159,14 +185,14 @@ public class PartitionRegistration {
         PartitionRegistration that = (PartitionRegistration) o;
         return tableId == that.tableId
                 && partitionId == that.partitionId
-                && frozen == that.frozen
+                && state == that.state
                 && Objects.equals(remoteDataDir, that.remoteDataDir)
                 && Objects.equals(bucketCount, that.bucketCount);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(tableId, partitionId, remoteDataDir, bucketCount, frozen);
+        return Objects.hash(tableId, partitionId, remoteDataDir, bucketCount, state);
     }
 
     @Override
@@ -181,8 +207,8 @@ public class PartitionRegistration {
                 + '\''
                 + ", bucketCount="
                 + bucketCount
-                + ", frozen="
-                + frozen
+                + ", state="
+                + state
                 + '}';
     }
 }

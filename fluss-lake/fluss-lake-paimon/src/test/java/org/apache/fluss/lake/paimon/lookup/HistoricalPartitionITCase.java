@@ -79,7 +79,11 @@ class HistoricalPartitionITCase extends FlinkPaimonTieringTestBase {
     @RegisterExtension
     public static final FlussClusterExtension FLUSS_CLUSTER_EXTENSION =
             FlussClusterExtension.builder()
-                    .setClusterConf(initConfig())
+                    .setClusterConf(
+                            initConfig()
+                                    .set(
+                                            ConfigOptions.AUTO_PARTITION_CHECK_INTERVAL,
+                                            Duration.ofSeconds(1)))
                     .setNumOfTabletServers(3)
                     .build();
 
@@ -441,8 +445,7 @@ class HistoricalPartitionITCase extends FlinkPaimonTieringTestBase {
                             false)
                     .get();
 
-            // Lowering retention triggers immediate auto-partition cleanup. Wait until both expired
-            // partitions are removed before verifying historical lookup fallback.
+            // Lowering retention triggers freezing. A later scan drops fully tiered partitions.
             waitUntilPartitionDropped(tablePath, EXPIRED_PARTITION_NAME);
             waitUntilPartitionDropped(tablePath, SECOND_EXPIRED_PARTITION_NAME);
 

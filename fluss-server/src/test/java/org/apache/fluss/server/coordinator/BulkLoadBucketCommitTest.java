@@ -35,6 +35,7 @@ import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.KvSnapshotFileMetadata;
 import org.apache.fluss.metadata.KvSnapshotFileMetadataJsonSerde;
 import org.apache.fluss.metadata.PartitionSpec;
+import org.apache.fluss.metadata.PartitionState;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -595,10 +596,11 @@ class BulkLoadBucketCommitTest {
         allocate();
         uploadSnapshot(snapshotId, offset);
         assertThat(
-                        client.markPartitionFrozen(
+                        client.advancePartitionState(
                                 TABLE,
                                 "p1",
-                                new TablePartition(bucket.getTableId(), bucket.getPartitionId())))
+                                new TablePartition(bucket.getTableId(), bucket.getPartitionId()),
+                                PartitionState.FREEZING))
                 .isPresent();
 
         assertThatThrownBy(this::commit).hasCauseInstanceOf(PartitionFrozenException.class);

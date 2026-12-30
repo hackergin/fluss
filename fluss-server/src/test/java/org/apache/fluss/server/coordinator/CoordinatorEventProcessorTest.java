@@ -2478,8 +2478,7 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
 
         @Override
         public void initAutoPartitionTables(
-                List<TableInfo> tableInfos,
-                LakeEnabledPartitionDropManager lakeEnabledPartitionDropManager) {
+                List<TableInfo> tableInfos, PartitionFreezeManager partitionFreezeManager) {
             initializedTableIds =
                     tableInfos.stream().map(TableInfo::getTableId).collect(Collectors.toSet());
             observedKvLeaderReplicaCountAtInit =

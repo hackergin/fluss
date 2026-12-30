@@ -509,7 +509,7 @@ public class CoordinatorRequestBatch {
             for (Map.Entry<TableBucket, PbNotifyLeaderAndIsrReqForBucket> entry :
                     notifyRequestEntry.getValue().entrySet()) {
                 int leader = entry.getValue().getLeader();
-                // The partition drop manager tracks freeze acknowledgements.
+                // The partition freeze manager tracks acknowledgements.
                 if (leader == serverId && !partitionFreezeRequestIds.containsKey(entry.getKey())) {
                     coordinatorContext.addPendingLeaderActivation(entry.getKey());
                     addedToPendingLeaderActivation.add(entry.getKey());

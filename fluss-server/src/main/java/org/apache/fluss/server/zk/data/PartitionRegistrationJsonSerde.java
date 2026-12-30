@@ -18,6 +18,7 @@
 package org.apache.fluss.server.zk.data;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.metadata.PartitionState;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.core.JsonGenerator;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.databind.JsonNode;
 import org.apache.fluss.utils.json.JsonDeserializer;
@@ -38,6 +39,7 @@ public class PartitionRegistrationJsonSerde
     private static final String PARTITION_ID_KEY = "partition_id";
     private static final String REMOTE_DATA_DIR_KEY = "remote_data_dir";
     private static final String BUCKET_COUNT_KEY = "bucket_count";
+    private static final String PARTITION_STATE_KEY = "partition_state";
     private static final String FROZEN_KEY = "frozen";
     private static final int VERSION = 2;
 
@@ -55,8 +57,9 @@ public class PartitionRegistrationJsonSerde
             generator.writeNumberField(BUCKET_COUNT_KEY, registration.getBucketCount());
         }
 
-        if (registration.isFrozen()) {
-            generator.writeBooleanField(FROZEN_KEY, true);
+        if (registration.isFreezeRequested()) {
+            generator.writeStringField(
+                    PARTITION_STATE_KEY, registration.getPartitionState().name());
         }
         generator.writeEndObject();
     }
@@ -77,7 +80,12 @@ public class PartitionRegistrationJsonSerde
         if (node.has(BUCKET_COUNT_KEY)) {
             bucketCount = node.get(BUCKET_COUNT_KEY).asInt();
         }
-        boolean frozen = node.has(FROZEN_KEY) && node.get(FROZEN_KEY).asBoolean();
-        return new PartitionRegistration(tableId, partitionId, remoteDataDir, bucketCount, frozen);
+        PartitionState state = PartitionState.ACTIVE;
+        if (node.has(PARTITION_STATE_KEY)) {
+            state = PartitionState.valueOf(node.get(PARTITION_STATE_KEY).asText());
+        } else if (node.path(FROZEN_KEY).asBoolean()) {
+            state = PartitionState.FREEZING;
+        }
+        return new PartitionRegistration(tableId, partitionId, remoteDataDir, bucketCount, state);
     }
 }

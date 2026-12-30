@@ -43,6 +43,7 @@ import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.KafkaTableSchema;
 import org.apache.fluss.metadata.LakeTableUtil;
 import org.apache.fluss.metadata.MergeEngineType;
+import org.apache.fluss.metadata.PartitionState;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaInfo;
@@ -1100,15 +1101,7 @@ public class MetadataManager {
                                             + "persisted bucket count after bucket count epoch %d.",
                                     tablePath, partitionName, bucketCountEpoch));
                 }
-                PartitionRegistration updatedReg =
-                        new PartitionRegistration(
-                                reg.getTableId(),
-                                reg.getPartitionId(),
-                                reg.getRemoteDataDir(),
-                                oldBucketCount);
-                if (reg.isFrozen()) {
-                    updatedReg = updatedReg.withFrozen();
-                }
+                PartitionRegistration updatedReg = reg.withBucketCount(oldBucketCount);
                 backfills.put(
                         partitionName,
                         new ZooKeeperClient.VersionedData<>(
@@ -1615,7 +1608,7 @@ public class MetadataManager {
         KeeperException.NoNodeException missing = null;
         if (registration != null) {
             checkTableGeneration(tablePath, tableId, registration.getTableId());
-            if (skipFrozen && registration.isFrozen()) {
+            if (skipFrozen && registration.isFreezeRequested()) {
                 return false;
             }
             try {
@@ -1699,18 +1692,21 @@ public class MetadataManager {
         }
     }
 
-    Optional<PartitionRegistration> markPartitionFrozen(
-            TablePath tablePath, String partitionName, TablePartition expectedPartition) {
+    Optional<PartitionRegistration> advancePartitionState(
+            TablePath tablePath,
+            String partitionName,
+            TablePartition expectedPartition,
+            PartitionState target) {
         try {
             return inLock(
                     partitionRegistrationLock,
                     () ->
-                            zookeeperClient.markPartitionFrozen(
-                                    tablePath, partitionName, expectedPartition));
+                            zookeeperClient.advancePartitionState(
+                                    tablePath, partitionName, expectedPartition, target));
         } catch (Exception e) {
             throw new FlussRuntimeException(
                     String.format(
-                            "Fail to mark partition '%s' of table %s as frozen.",
+                            "Failed to update the state of partition '%s' of table %s.",
                             partitionName, tablePath),
                     e);
         }

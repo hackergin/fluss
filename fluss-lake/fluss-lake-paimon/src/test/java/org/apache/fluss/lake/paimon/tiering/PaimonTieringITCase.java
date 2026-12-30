@@ -118,7 +118,11 @@ class PaimonTieringITCase extends FlinkPaimonTieringTestBase {
     @RegisterExtension
     public static final FlussClusterExtension FLUSS_CLUSTER_EXTENSION =
             FlussClusterExtension.builder()
-                    .setClusterConf(initConfig())
+                    .setClusterConf(
+                            initConfig()
+                                    .set(
+                                            ConfigOptions.AUTO_PARTITION_CHECK_INTERVAL,
+                                            Duration.ofSeconds(1)))
                     .setNumOfTabletServers(3)
                     .build();
 
@@ -266,16 +270,11 @@ class PaimonTieringITCase extends FlinkPaimonTieringTestBase {
                         Duration.ofMinutes(2),
                         "Retention did not freeze the untiered partition");
         TableBucket bucket = new TableBucket(tableId, frozenPartition.getPartitionId(), 0);
-        // The freeze is persisted before the leader starts rejecting writes.
-        retry(
-                Duration.ofSeconds(30),
-                () ->
-                        assertThatThrownBy(
-                                        () ->
-                                                getLeaderReplica(bucket)
-                                                        .appendRecordsToLeader(
-                                                                MemoryLogRecords.EMPTY, 1))
-                                .isInstanceOf(PartitionFrozenException.class));
+        assertThatThrownBy(
+                        () ->
+                                getLeaderReplica(bucket)
+                                        .appendRecordsToLeader(MemoryLogRecords.EMPTY, 1))
+                .isInstanceOf(PartitionFrozenException.class);
         try (Table table = conn.getTable(tablePath)) {
             AppendWriter writer = table.newAppend().createWriter();
             assertThatThrownBy(

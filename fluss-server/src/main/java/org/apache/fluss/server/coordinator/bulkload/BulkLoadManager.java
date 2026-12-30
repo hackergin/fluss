@@ -700,8 +700,8 @@ public final class BulkLoadManager {
         }
 
         PartitionRegistration registration = partition.data();
-        if (registration.isFrozen()) {
-            throw new PartitionFrozenException("The partition is frozen for retention deletion.");
+        if (registration.isFreezeRequested()) {
+            throw new PartitionFrozenException("The partition is frozen.");
         }
         int bucketCount =
                 registration.getBucketCountOrDefault(table.bucketCount, table.bucketCountEpoch);

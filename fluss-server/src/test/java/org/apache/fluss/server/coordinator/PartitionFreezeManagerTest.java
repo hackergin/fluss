@@ -24,6 +24,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.metadata.PartitionInfo;
+import org.apache.fluss.metadata.PartitionState;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.Schema;
@@ -86,7 +87,7 @@ import java.util.function.BiConsumer;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Exercises task recovery, aggregation and stale callbacks with real ZooKeeper metadata. */
-class LakeEnabledPartitionDropManagerTest {
+class PartitionFreezeManagerTest {
     private static final String PARTITION_NAME = "2024091000";
 
     @RegisterExtension
@@ -106,15 +107,40 @@ class LakeEnabledPartitionDropManagerTest {
     }
 
     @Test
+    void testFreezeWaitsForCurrentLeadersAndRetriesCompletion() throws Exception {
+        try (Fixture f = new Fixture()) {
+            Map<Integer, List<Integer>> assignment =
+                    f.context.getPartitionAssignment(new TablePartition(1, f.partitionId));
+            List<Integer> replicas = assignment.remove(1);
+            f.scanExpiredPartition();
+            f.reply(0, 120L);
+            assertThat(f.registration().getPartitionState()).isEqualTo(PartitionState.FREEZING);
+            assignment.put(1, replicas);
+            f.bumpLeader(0);
+            f.clock.advanceTime(Duration.ofMinutes(1));
+            f.manager.processPendingFreezes();
+            f.reply(0, 0L);
+            assertThat(f.registration().getPartitionState()).isEqualTo(PartitionState.FREEZING);
+
+            f.failNextUpdate = true;
+            f.reply(1, 121L, 0L);
+            assertThat(f.registration().getPartitionState()).isEqualTo(PartitionState.FREEZING);
+            f.manager.processPendingFreezes();
+            assertThat(f.registration().getPartitionState()).isEqualTo(PartitionState.FROZEN);
+            assertThat(f.channel.requests).hasSize(2);
+        }
+    }
+
+    @Test
     void testDropRequestCanBeRetriedAfterLostFreezeReply() throws Exception {
         try (Fixture f = new Fixture(1)) {
             f.loseFreezeReply = true;
-            f.begin();
-            assertThat(f.registration().isFrozen()).isTrue();
-            f.manager.processPendingPartitionDrops();
+            f.scanExpiredPartition();
+            assertThat(f.registration().isFreezeRequested()).isTrue();
+            f.manager.processPendingFreezes();
             assertThat(f.channel.requests).isEmpty();
 
-            f.begin();
+            f.scanExpiredPartition();
             assertThat(f.context.isPartitionFrozen(f.partitionId)).isTrue();
             assertThat(f.channel.requests).hasSize(1);
             assertThat(f.channel.requests.get(0).getNotifyBucketsLeaderReqAt(0).isFrozen())
@@ -123,27 +149,27 @@ class LakeEnabledPartitionDropManagerTest {
     }
 
     @Test
-    void testWaitsForAllLeadersBeforeDroppingPartition() throws Exception {
+    void testWaitsForAllLeadersBeforeCompletingFreeze() throws Exception {
         try (Fixture f = new Fixture()) {
-            f.begin();
-            assertThat(f.registration().isFrozen()).isTrue();
-            assertThat(f.metadata.dropPartition(f.table, f.partitionSpec, true, true)).isFalse();
+            f.scanExpiredPartition();
+            assertThat(f.registration().isFreezeRequested()).isTrue();
+            assertThat(f.metadata.dropFrozenPartition(f.table, PARTITION_NAME, f.partitionId))
+                    .isFalse();
             f.reply(0, 0L, null);
             assertThat(f.exists()).isTrue();
             f.clock.advanceTime(Duration.ofMinutes(5));
-            f.manager.processPendingPartitionDrops();
+            f.manager.processPendingFreezes();
             assertThat(f.channel.requests.get(1).getNotifyBucketsLeaderReqsCount()).isEqualTo(1);
             f.reply(1, 0L);
-            assertThat(f.exists()).isFalse();
+            assertThat(f.registration().getPartitionState()).isEqualTo(PartitionState.FULLY_TIERED);
         }
     }
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
-    void testDeletesWhenLakeReachesFrozenBoundaryWithoutAnotherRpc(boolean commitBeforeAck)
-            throws Exception {
+    void testDeletesOnlyOnNextRetentionScanAfterTiering(boolean commitBeforeAck) throws Exception {
         try (Fixture f = new Fixture(1)) {
-            f.begin();
+            f.scanExpiredPartition();
             if (commitBeforeAck) {
                 f.commitLakeOffset(120);
             }
@@ -151,11 +177,14 @@ class LakeEnabledPartitionDropManagerTest {
 
             if (!commitBeforeAck) {
                 f.commitLakeOffset(119);
-                assertThat(f.exists()).isTrue();
+                f.scanExpiredPartition();
+                assertThat(f.registration().getPartitionState()).isEqualTo(PartitionState.FROZEN);
                 f.clock.advanceTime(Duration.ofMinutes(5));
-                f.manager.processPendingPartitionDrops();
+                f.manager.processPendingFreezes();
                 f.commitLakeOffset(120);
             }
+            assertThat(f.registration().getPartitionState()).isEqualTo(PartitionState.FULLY_TIERED);
+            f.scanExpiredPartition();
             assertThat(f.exists()).isFalse();
             assertThat(f.channel.requests).hasSize(1);
         }
@@ -177,14 +206,14 @@ class LakeEnabledPartitionDropManagerTest {
                             reads.add(read);
                         })) {
             f.storeLakeOffset(failFirstRead ? 120 : 119);
-            f.begin();
+            f.scanExpiredPartition();
             f.reply(0, 120L);
             if (!failFirstRead) {
                 f.completeLakeRead(reads);
                 f.storeLakeOffset(120);
             }
             assertThat(reads).isEmpty();
-            assertThat(f.registration().isFrozen()).isTrue();
+            assertThat(f.registration().isFreezeRequested()).isTrue();
 
             f.manager.startup();
             f.runScheduledCheckAfter(Duration.ofMinutes(9));
@@ -199,70 +228,80 @@ class LakeEnabledPartitionDropManagerTest {
             f.runScheduledCheckAfter(Duration.ofMinutes(10));
             f.completeLakeRead(reads);
             assertThat(reads).isEmpty();
-            assertThat(f.exists()).isFalse();
+            assertThat(f.registration().getPartitionState()).isEqualTo(PartitionState.FULLY_TIERED);
         }
     }
 
     @Test
     void testRetriesOnLeaderChangeAndIgnoresOldReplies() throws Exception {
         try (Fixture f = new Fixture()) {
-            f.begin();
+            f.scanExpiredPartition();
             f.reply(0, 120L, null);
             f.commitLakeOffset(120);
             // The new epochs invalidate both the acknowledgement and the retry delay.
             f.bumpLeader(0);
             f.bumpLeader(1);
-            f.manager.processPendingPartitionDrops();
+            f.manager.processPendingFreezes();
             assertThat(f.channel.requests).hasSize(2);
             assertThat(f.channel.requests.get(1).getNotifyBucketsLeaderReqsCount()).isEqualTo(2);
             // Re-deliver the first callback after the new epoch's request is pending.
             f.reply(0, 0L, 0L);
             assertThat(f.exists()).isTrue();
-            f.manager.processPendingPartitionDrops();
+            f.manager.processPendingFreezes();
             assertThat(f.channel.requests).hasSize(2);
             // The cached lake offset covers the old leader's boundary only.
             f.reply(1, 125L, 0L);
             assertThat(f.exists()).isTrue();
             f.commitLakeOffset(125);
-            assertThat(f.exists()).isFalse();
+            assertThat(f.registration().getPartitionState()).isEqualTo(PartitionState.FULLY_TIERED);
         }
     }
 
     @Test
     void testRetriesFreezeAfterRpcTimeout() throws Exception {
         try (Fixture f = new Fixture(1)) {
-            f.begin();
+            f.scanExpiredPartition();
             f.channel.callbacks.get(0).accept(null, new TimeoutException());
             f.drain();
-            assertThat(f.registration().isFrozen()).isTrue();
+            assertThat(f.registration().isFreezeRequested()).isTrue();
             f.clock.advanceTime(Duration.ofMinutes(5));
-            f.manager.processPendingPartitionDrops();
+            f.manager.processPendingFreezes();
             f.reply(1, 0L);
-            assertThat(f.exists()).isFalse();
+            assertThat(f.registration().getPartitionState()).isEqualTo(PartitionState.FULLY_TIERED);
         }
     }
 
     @Test
     void testStaleIdentityCannotFreezeOrDeleteReplacement() throws Exception {
         try (Fixture f = new Fixture(1)) {
-            f.begin();
+            f.scanExpiredPartition();
             long replacementId = f.partitionId + 100;
             zk.updatePartitionRegistration(
                     f.path, PARTITION_NAME, new PartitionRegistration(1, replacementId, "/dir", 1));
             assertThat(
-                            zk.markPartitionFrozen(
-                                    f.path, PARTITION_NAME, new TablePartition(1, f.partitionId)))
+                            zk.advancePartitionState(
+                                    f.path,
+                                    PARTITION_NAME,
+                                    new TablePartition(1, f.partitionId),
+                                    PartitionState.FREEZING))
                     .isEmpty();
             assertThat(
-                            zk.markPartitionFrozen(
-                                    f.path, PARTITION_NAME, new TablePartition(2, replacementId)))
+                            zk.advancePartitionState(
+                                    f.path,
+                                    PARTITION_NAME,
+                                    new TablePartition(2, replacementId),
+                                    PartitionState.FREEZING))
                     .isEmpty();
-            assertThat(f.registration().isFrozen()).isFalse();
+            assertThat(f.registration().isFreezeRequested()).isFalse();
 
-            zk.markPartitionFrozen(f.path, PARTITION_NAME, new TablePartition(1, replacementId));
+            zk.advancePartitionState(
+                    f.path,
+                    PARTITION_NAME,
+                    new TablePartition(1, replacementId),
+                    PartitionState.FREEZING);
             f.reply(0, 0L);
             assertThat(f.registration().getPartitionId()).isEqualTo(replacementId);
-            assertThat(f.registration().isFrozen()).isTrue();
+            assertThat(f.registration().isFreezeRequested()).isTrue();
         }
     }
 
@@ -295,8 +334,9 @@ class LakeEnabledPartitionDropManagerTest {
         private final ResolvedPartitionSpec partitionSpec;
         private final long partitionId;
         private final Executor ioExecutor;
-        private final LakeEnabledPartitionDropManager manager;
+        private final PartitionFreezeManager manager;
         private boolean loseFreezeReply;
+        private boolean failNextUpdate;
 
         private Fixture() throws Exception {
             this(2);
@@ -315,13 +355,18 @@ class LakeEnabledPartitionDropManagerTest {
             metadata =
                     new MetadataManager(zk, conf, new LakeCatalogDynamicLoader(conf, null, true)) {
                         @Override
-                        Optional<PartitionRegistration> markPartitionFrozen(
+                        Optional<PartitionRegistration> advancePartitionState(
                                 TablePath tablePath,
                                 String partitionName,
-                                TablePartition expectedPartition) {
+                                TablePartition expectedPartition,
+                                PartitionState target) {
+                            if (failNextUpdate) {
+                                failNextUpdate = false;
+                                throw new NetworkException("Failed state update");
+                            }
                             Optional<PartitionRegistration> stored =
-                                    super.markPartitionFrozen(
-                                            tablePath, partitionName, expectedPartition);
+                                    super.advancePartitionState(
+                                            tablePath, partitionName, expectedPartition, target);
                             if (loseFreezeReply) {
                                 loseFreezeReply = false;
                                 throw new NetworkException("Lost freeze reply");
@@ -396,8 +441,8 @@ class LakeEnabledPartitionDropManagerTest {
             manager = newManager();
         }
 
-        private LakeEnabledPartitionDropManager newManager() {
-            return new LakeEnabledPartitionDropManager(
+        private PartitionFreezeManager newManager() {
+            return new PartitionFreezeManager(
                     metadata,
                     zk,
                     channel,
@@ -423,7 +468,7 @@ class LakeEnabledPartitionDropManagerTest {
                     ioExecutor);
         }
 
-        private void begin() {
+        private void scanExpiredPartition() {
             manager.requestDrop(path, table.getTableId(), PARTITION_NAME);
             drain();
         }

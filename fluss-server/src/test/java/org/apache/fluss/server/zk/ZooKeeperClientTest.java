@@ -31,6 +31,7 @@ import org.apache.fluss.exception.TableAlreadyExistException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.DatabaseSummary;
+import org.apache.fluss.metadata.PartitionState;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaInfo;
@@ -248,18 +249,66 @@ class ZooKeeperClientTest {
         zookeeperClient.close();
     }
 
-    @Test
-    void testFrozenPartitionDeletionRecordsTombstone() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testFrozenPartitionDeletionRequiresFullTiering(boolean updateTombstone) throws Exception {
         TablePath path = TablePath.of("db", "frozen");
         registerTombstoneTable(path, 42);
         registerTombstonePartition(path, "p1", 11);
+        TablePartition partition = new TablePartition(42, 11);
 
-        assertThat(zookeeperClient.deleteFrozenPartitionIfMatches(path, "p1", 11, true)).isFalse();
-        zookeeperClient.markPartitionFrozen(path, "p1", new TablePartition(42, 11));
-        assertThat(zookeeperClient.deleteFrozenPartitionIfMatches(path, "p1", 11, true)).isTrue();
+        assertThat(zookeeperClient.getPartition(path, "p1").get().isFreezeRequested()).isFalse();
+        assertThat(zookeeperClient.deleteFrozenPartitionIfMatches(path, "p1", 11, updateTombstone))
+                .isFalse();
+
+        zookeeperClient.advancePartitionState(path, "p1", partition, PartitionState.FREEZING);
+        assertThat(zookeeperClient.getPartition(path, "p1").get().isFreezeRequested()).isTrue();
+        assertThat(zookeeperClient.deleteFrozenPartitionIfMatches(path, "p1", 11, updateTombstone))
+                .isFalse();
+
+        zookeeperClient.advancePartitionState(path, "p1", partition, PartitionState.FROZEN);
+        assertThat(zookeeperClient.deleteFrozenPartitionIfMatches(path, "p1", 11, updateTombstone))
+                .isFalse();
+
+        zookeeperClient.advancePartitionState(path, "p1", partition, PartitionState.FULLY_TIERED);
+        int tieredVersion = zookeeperClient.getPartitionWithVersion(path, "p1").get().zkVersion();
+        zookeeperClient.advancePartitionState(path, "p1", partition, PartitionState.FROZEN);
+        zookeeperClient.advancePartitionState(path, "p1", partition, PartitionState.FREEZING);
+        assertThat(zookeeperClient.getPartitionWithVersion(path, "p1").get().zkVersion())
+                .isEqualTo(tieredVersion);
+        assertThat(zookeeperClient.getPartition(path, "p1").get().isFullyTiered()).isTrue();
+        assertThat(tombstone(path, 42)).isEqualTo(PartitionTombstone.EMPTY);
+
+        assertThat(zookeeperClient.deleteFrozenPartitionIfMatches(path, "p1", 11, updateTombstone))
+                .isTrue();
         assertThat(zookeeperClient.getPartition(path, "p1")).isEmpty();
         assertThat(tombstone(path, 42))
-                .isEqualTo(PartitionTombstone.EMPTY.withDeletedPartition(11));
+                .isEqualTo(
+                        updateTombstone
+                                ? PartitionTombstone.EMPTY.withDeletedPartition(11)
+                                : PartitionTombstone.EMPTY);
+    }
+
+    @Test
+    void testConcurrentFreezeAdvanceTriggersCasConflict() throws Exception {
+        TablePath path = TablePath.of("db", "freeze_cas");
+        registerTombstoneTable(path, 42);
+        registerTombstonePartition(path, "p1", 11);
+        TablePartition partition = new TablePartition(42, 11);
+        zookeeperClient.advancePartitionState(path, "p1", partition, PartitionState.FREEZING);
+        ZooKeeperClient delayed =
+                interleavingClient(
+                        false,
+                        () ->
+                                zookeeperClient.advancePartitionState(
+                                        path, "p1", partition, PartitionState.FROZEN));
+
+        assertThatThrownBy(
+                        () ->
+                                delayed.advancePartitionState(
+                                        path, "p1", partition, PartitionState.FROZEN))
+                .isInstanceOf(KeeperException.BadVersionException.class);
+        assertThat(zookeeperClient.getPartition(path, "p1").get().isFrozen()).isTrue();
     }
 
     @Test

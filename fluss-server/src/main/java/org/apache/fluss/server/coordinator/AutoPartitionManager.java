@@ -95,7 +95,7 @@ public class AutoPartitionManager implements AutoCloseable {
     private final RemoteDirDynamicLoader remoteDirDynamicLoader;
     private final ReplicaCapacityController replicaCapacityController;
     private final Clock clock;
-    private LakeEnabledPartitionDropManager lakeEnabledPartitionDropManager;
+    private PartitionFreezeManager partitionFreezeManager;
 
     private final long periodicInterval;
     private final AtomicBoolean isClosed = new AtomicBoolean(false);
@@ -156,9 +156,8 @@ public class AutoPartitionManager implements AutoCloseable {
      * Initializes auto-partition tables and their lake retention handler before scheduling work.
      */
     public void initAutoPartitionTables(
-            List<TableInfo> tableInfos,
-            LakeEnabledPartitionDropManager lakeEnabledPartitionDropManager) {
-        this.lakeEnabledPartitionDropManager = lakeEnabledPartitionDropManager;
+            List<TableInfo> tableInfos, PartitionFreezeManager partitionFreezeManager) {
+        this.partitionFreezeManager = partitionFreezeManager;
         tableInfos.forEach(
                 tableInfo -> {
                     addAutoPartitionTable(tableInfo, false);
@@ -672,9 +671,9 @@ public class AutoPartitionManager implements AutoCloseable {
         TablePath tablePath = tableInfo.getTablePath();
         long tableId = tableInfo.getTableId();
         if (lakeEnabled) {
-            // Keep partitions cached until lake tiering catches up and the drop event arrives.
+            // Keep the partition cached so each scan rechecks expiration until the drop event.
             dropIterator.forEachRemaining(
-                    name -> lakeEnabledPartitionDropManager.requestDrop(tablePath, tableId, name));
+                    name -> partitionFreezeManager.requestDrop(tablePath, tableId, name));
             return;
         }
         boolean deletionFailed = false;

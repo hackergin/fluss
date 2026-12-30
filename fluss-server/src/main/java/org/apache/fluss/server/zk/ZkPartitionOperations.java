@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.zk;
 
+import org.apache.fluss.metadata.PartitionState;
 import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.zk.ZooKeeperClient.VersionedData;
@@ -26,15 +27,16 @@ import org.apache.fluss.shaded.zookeeper3.org.apache.zookeeper.KeeperException;
 
 import java.util.Optional;
 
-/** Versioned ZooKeeper operations for freezing and retiring lake-enabled partitions. */
+/** Versioned ZooKeeper operations for freezing and retiring partitions. */
 final class ZkPartitionOperations {
     private ZkPartitionOperations() {}
 
-    static Optional<PartitionRegistration> markPartitionFrozen(
+    static Optional<PartitionRegistration> advancePartitionState(
             ZooKeeperClient client,
             TablePath tablePath,
             String partitionName,
-            TablePartition expectedPartition)
+            TablePartition expectedPartition,
+            PartitionState target)
             throws Exception {
         VersionedData<PartitionRegistration> partition =
                 client.getPartitionWithVersion(tablePath, partitionName).orElse(null);
@@ -42,19 +44,19 @@ final class ZkPartitionOperations {
             return Optional.empty();
         }
         PartitionRegistration registration = partition.data();
-        if (registration.isFrozen()) {
+        PartitionRegistration updated = registration.advanceTo(target);
+        if (updated.equals(registration)) {
             return Optional.of(registration);
         }
 
-        PartitionRegistration frozenRegistration = registration.withFrozen();
         try {
             client.getCuratorClient()
                     .setData()
                     .withVersion(partition.zkVersion())
                     .forPath(
                             PartitionZNode.path(tablePath, partitionName),
-                            PartitionZNode.encode(frozenRegistration));
-            return Optional.of(frozenRegistration);
+                            PartitionZNode.encode(updated));
+            return Optional.of(updated);
         } catch (KeeperException.NoNodeException e) {
             return Optional.empty();
         }
@@ -71,7 +73,7 @@ final class ZkPartitionOperations {
                 client.getPartitionWithVersion(tablePath, partitionName).orElse(null);
         if (partition == null
                 || partition.data().getPartitionId() != expectedPartitionId
-                || !partition.data().isFrozen()) {
+                || !partition.data().isFullyTiered()) {
             return false;
         }
         if (updateTombstone) {

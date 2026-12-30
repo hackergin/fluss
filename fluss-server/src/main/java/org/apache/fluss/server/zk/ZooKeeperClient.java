@@ -31,6 +31,7 @@ import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.NotCoordinatorLeaderException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.metadata.DatabaseSummary;
+import org.apache.fluss.metadata.PartitionState;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.Schema;
@@ -1059,12 +1060,11 @@ public class ZooKeeperClient implements AutoCloseable {
         return getPartitionRegistrations(tablePath, getPartitions(tablePath));
     }
 
-    /** Freezes the partition only if both the table and partition IDs match. */
-    public Optional<PartitionRegistration> markPartitionFrozen(
-            TablePath tablePath, String partitionName, TablePartition expectedPartition)
+    /** Advances the lifecycle of the matching physical partition with a version check. */
+    public Optional<PartitionRegistration> advancePartitionState(
+            TablePath path, String name, TablePartition expected, PartitionState target)
             throws Exception {
-        return ZkPartitionOperations.markPartitionFrozen(
-                this, tablePath, partitionName, expectedPartition);
+        return ZkPartitionOperations.advancePartitionState(this, path, name, expected, target);
     }
 
     /** Get the partition name and registrations for the partitions of tables in ZK. */

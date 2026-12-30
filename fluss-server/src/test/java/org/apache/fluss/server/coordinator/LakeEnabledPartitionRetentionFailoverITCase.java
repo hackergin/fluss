@@ -134,7 +134,7 @@ class LakeEnabledPartitionRetentionFailoverITCase {
                         () ->
                                 zooKeeperClient
                                         .getPartition(tablePath, expiredPartition)
-                                        .filter(PartitionRegistration::isFrozen),
+                                        .filter(PartitionRegistration::isFreezeRequested),
                         Duration.ofMinutes(3),
                         "Expired partition was not frozen");
         assertThat(frozenRegistration.getPartitionId()).isEqualTo(partitionId);
@@ -148,10 +148,7 @@ class LakeEnabledPartitionRetentionFailoverITCase {
                                 .isInstanceOf(PartitionFrozenException.class));
         commitLakeSnapshot(tablePath, tableBucket, 1L, frozenOffset - 1);
 
-        // Disable retention for this table so a later scan cannot resubmit the expired partition.
-        // After a coordinator restart, a scan could create a new drop task and make the test pass
-        // even if startup failed to recover the frozen partition from ZooKeeper. After a tablet
-        // server failover, the running coordinator must finish the drop it already tracks.
+        // The freeze must finish across failover even if no retention scan can request it again.
         setRetention(coordinatorGateway, tablePath, -1);
         if (target == FailoverTarget.COORDINATOR) {
             FLUSS_CLUSTER_EXTENSION.stopCoordinatorServer();
@@ -166,6 +163,17 @@ class LakeEnabledPartitionRetentionFailoverITCase {
             assertThat(zooKeeperClient.getPartition(tablePath, expiredPartition)).isPresent();
 
             commitLakeSnapshot(tablePath, tableBucket, 2L, frozenOffset);
+            PartitionRegistration tiered =
+                    waitValue(
+                            () ->
+                                    zooKeeperClient
+                                            .getPartition(tablePath, expiredPartition)
+                                            .filter(PartitionRegistration::isFullyTiered),
+                            Duration.ofMinutes(3),
+                            "Partition did not reach FULLY_TIERED with retention disabled");
+            assertThat(tiered.getPartitionId()).isEqualTo(partitionId);
+
+            setRetention(coordinatorGateway, tablePath, 0);
             waitUntil(
                     () -> !zooKeeperClient.getPartition(tablePath, expiredPartition).isPresent(),
                     Duration.ofMinutes(3),
