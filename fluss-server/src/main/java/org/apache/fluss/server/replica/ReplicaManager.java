@@ -1920,7 +1920,7 @@ public class ReplicaManager implements ServerReconfigurable {
                         logReadResult.put(
                                 tb,
                                 new LogReadResult(
-                                        remoteFirstFetchResult,
+                                        markDrained(replica, remoteFirstFetchResult),
                                         LogOffsetMetadata.UNKNOWN_OFFSET_METADATA));
                         continue;
                     }
@@ -1949,7 +1949,11 @@ public class ReplicaManager implements ServerReconfigurable {
                                         : -1L);
                 logReadResult.put(
                         tb,
-                        new LogReadResult(fetchLogResult, fetchedData.getFetchOffsetMetadata()));
+                        new LogReadResult(
+                                isFromFollower
+                                        ? fetchLogResult
+                                        : markDrained(replica, fetchLogResult),
+                                fetchedData.getFetchOffsetMetadata()));
 
                 // update metrics
                 if (isFromFollower) {
@@ -1972,6 +1976,9 @@ public class ReplicaManager implements ServerReconfigurable {
                 FetchLogResultForBucket result;
                 if (replica != null && e instanceof LogOffsetOutOfRangeException) {
                     result = handleFetchOutOfRangeException(replica, fetchOffset, e);
+                    if (!isFromFollower && !result.failed()) {
+                        result = markDrained(replica, result);
+                    }
                 } else {
                     result = FetchLogResultForBucket.error(tb, ApiError.fromThrowable(e));
                 }
@@ -1980,6 +1987,16 @@ public class ReplicaManager implements ServerReconfigurable {
             }
         }
         return logReadResult;
+    }
+
+    private static FetchLogResultForBucket markDrained(
+            Replica replica, FetchLogResultForBucket result) {
+        long hw = result.getHighWatermark();
+        if (result.failed() || hw < 0) {
+            return result;
+        }
+        long logStartOffset = replica.frozenLogStartOffsetAt(hw);
+        return logStartOffset >= 0 ? result.asFrozenAndDrained(logStartOffset) : result;
     }
 
     private @Nullable FetchLogResultForBucket tryFetchRemoteFirst(

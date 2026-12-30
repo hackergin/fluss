@@ -928,6 +928,16 @@ pub struct DropPartitionRequest {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct DropPartitionResponse {}
+/// Address the physical partition so retries cannot freeze a same-name replacement.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FreezePartitionRequest {
+    #[prost(int64, required, tag = "1")]
+    pub table_id: i64,
+    #[prost(int64, required, tag = "2")]
+    pub partition_id: i64,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FreezePartitionResponse {}
 /// commit remote log manifest request and response
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CommitRemoteLogManifestRequest {
@@ -1691,7 +1701,7 @@ pub struct PbFetchLogRespForBucket {
     pub error_message: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(int64, optional, tag = "5")]
     pub high_watermark: ::core::option::Option<i64>,
-    /// TODO now we don't introduce log start offset, but remain it in protobuf
+    /// First retained offset for a frozen_and_drained bucket. Other responses use zero.
     #[prost(int64, optional, tag = "6")]
     pub log_start_offset: ::core::option::Option<i64>,
     #[prost(message, optional, tag = "7")]
@@ -1707,6 +1717,10 @@ pub struct PbFetchLogRespForBucket {
     /// returned for KV follower fetches and is distinct from the physical log_start_offset.
     #[prost(int64, optional, tag = "10")]
     pub min_retain_offset: ::core::option::Option<i64>,
+    /// The serving leader is frozen and this response's high_watermark equals its log end.
+    /// Fields 11 and 12 are used by index replication and sync_index_watermark on main.
+    #[prost(bool, optional, tag = "13")]
+    pub frozen_and_drained: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PbPutKvReqForBucket {
@@ -2021,6 +2035,9 @@ pub struct PbPartitionInfo {
     /// the actual bucket count for this partition, used for per-partition bucket rescale
     #[prost(int32, optional, tag = "4")]
     pub bucket_count: ::core::option::Option<i32>,
+    /// PartitionState code. A missing field means ACTIVE.
+    #[prost(int32, optional, tag = "5")]
+    pub partition_state: ::core::option::Option<i32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PbPartitionSpec {

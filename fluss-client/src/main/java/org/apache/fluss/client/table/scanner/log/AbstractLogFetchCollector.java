@@ -36,8 +36,10 @@ import javax.annotation.concurrent.ThreadSafe;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** Shared implementation for polling completed fetches into scanner results. */
 @ThreadSafe
@@ -60,7 +62,7 @@ abstract class AbstractLogFetchCollector<T, R> {
     }
 
     /**
-     * Return the fetched log records, empty the record buffer and update the consumed position.
+     * Collect the records and next positions for the scanner to publish on a successful poll.
      *
      * <p>NOTE: empty record lists may still advance the consumed position.
      *
@@ -71,6 +73,7 @@ abstract class AbstractLogFetchCollector<T, R> {
     public R collectFetch(final LogFetchBuffer logFetchBuffer) {
         Map<TableBucket, List<T>> fetched = new HashMap<>();
         Map<TableBucket, Long> consumedUpToOffsets = new HashMap<>();
+        Set<TableBucket> finishedBuckets = Collections.emptySet();
         int recordsRemaining = maxPollRecords;
 
         try {
@@ -84,7 +87,10 @@ abstract class AbstractLogFetchCollector<T, R> {
 
                     if (!completedFetch.isInitialized()) {
                         try {
-                            CompletedFetch initialized = initialize(completedFetch);
+                            Long offset =
+                                    expectedOffset(
+                                            completedFetch, consumedUpToOffsets, finishedBuckets);
+                            CompletedFetch initialized = initialize(completedFetch, offset);
                             logFetchBuffer.setNextInLineFetch(initialized);
                             if (initialized == null) {
                                 completedFetch.drain();
@@ -105,11 +111,24 @@ abstract class AbstractLogFetchCollector<T, R> {
 
                     logFetchBuffer.poll();
                 } else {
-                    List<T> records = fetchRecords(nextInLineFetch, recordsRemaining);
+                    Long offset =
+                            expectedOffset(nextInLineFetch, consumedUpToOffsets, finishedBuckets);
+                    List<T> records = fetchRecords(nextInLineFetch, recordsRemaining, offset);
+                    if (records == null) {
+                        continue;
+                    }
                     TableBucket tableBucket = nextInLineFetch.tableBucket;
                     // Always record the advanced next fetch offset for this bucket, even when
                     // the materialized record list is empty.
-                    consumedUpToOffsets.put(tableBucket, nextInLineFetch.nextFetchOffset());
+                    if (nextInLineFetch.nextFetchOffset() >= 0L) {
+                        consumedUpToOffsets.put(tableBucket, nextInLineFetch.nextFetchOffset());
+                    }
+                    if (nextInLineFetch.isFinished()) {
+                        if (finishedBuckets.isEmpty()) {
+                            finishedBuckets = new HashSet<>();
+                        }
+                        finishedBuckets.add(tableBucket);
+                    }
                     recordsRemaining -= fetchedRecordCount(nextInLineFetch, records);
                     if (!records.isEmpty()) {
                         List<T> currentRecords = fetched.get(tableBucket);
@@ -143,7 +162,16 @@ abstract class AbstractLogFetchCollector<T, R> {
             throw e;
         }
 
-        return toResult(fetched, consumedUpToOffsets);
+        return toResult(fetched, consumedUpToOffsets, finishedBuckets);
+    }
+
+    // Multiple responses for the same bucket may be collected before this poll is published.
+    private static @Nullable Long expectedOffset(
+            CompletedFetch fetch, Map<TableBucket, Long> offsets, Set<TableBucket> finished) {
+        Long offset = fetch.currentScanOffset();
+        return offset == null || finished.contains(fetch.tableBucket)
+                ? null
+                : offsets.getOrDefault(fetch.tableBucket, offset);
     }
 
     /** Returns the scanned record count, including records rejected before materialization. */
@@ -153,13 +181,13 @@ abstract class AbstractLogFetchCollector<T, R> {
 
     /** Initialize a {@link CompletedFetch} object. */
     @Nullable
-    private CompletedFetch initialize(CompletedFetch completedFetch) {
+    private CompletedFetch initialize(CompletedFetch completedFetch, @Nullable Long offset) {
         TableBucket tb = completedFetch.tableBucket;
         ApiError error = completedFetch.error;
 
         try {
             if (error.isSuccess()) {
-                return handleInitializeSuccess(completedFetch);
+                return handleInitializeSuccess(completedFetch, offset);
             } else {
                 handleInitializeErrors(
                         completedFetch,
@@ -178,13 +206,13 @@ abstract class AbstractLogFetchCollector<T, R> {
         }
     }
 
-    private @Nullable CompletedFetch handleInitializeSuccess(CompletedFetch completedFetch) {
+    private @Nullable CompletedFetch handleInitializeSuccess(
+            CompletedFetch completedFetch, @Nullable Long offset) {
         TableBucket tb = completedFetch.tableBucket;
         long fetchOffset = completedFetch.nextFetchOffset();
 
         // we are interested in this fetch only if the beginning offset matches the
         // current consumed position.
-        Long offset = logScannerStatus.getBucketOffset(tb);
         if (offset == null) {
             log.debug(
                     "Discarding stale fetch response for bucket {} since the expected offset is null which means the bucket has been unsubscribed.",
@@ -255,9 +283,11 @@ abstract class AbstractLogFetchCollector<T, R> {
         }
     }
 
-    protected List<T> fetchRecords(CompletedFetch nextInLineFetch, int maxRecords) {
+    /** Returns null for stale fetches so they cannot report progress on a new subscription. */
+    @Nullable
+    private List<T> fetchRecords(
+            CompletedFetch nextInLineFetch, int maxRecords, @Nullable Long offset) {
         TableBucket tb = nextInLineFetch.tableBucket;
-        Long offset = nextInLineFetch.currentScanOffset();
         if (offset == null) {
             log.debug(
                     "Ignoring fetched records for {} at offset {} since the bucket assignment changed.",
@@ -271,16 +301,6 @@ abstract class AbstractLogFetchCollector<T, R> {
                         records.size(),
                         offset,
                         tb);
-
-                if (nextInLineFetch.nextFetchOffset() > offset) {
-                    log.trace(
-                            "Updating fetch offset from {} to {} for bucket {} and returning {} records from poll()",
-                            offset,
-                            nextInLineFetch.nextFetchOffset(),
-                            tb,
-                            records.size());
-                    logScannerStatus.updateOffset(tb, nextInLineFetch.nextFetchOffset());
-                }
                 return records;
             } else {
                 // these records aren't next in line based on the last consumed offset, ignore them
@@ -295,7 +315,7 @@ abstract class AbstractLogFetchCollector<T, R> {
 
         log.trace("Draining fetched records for bucket {}", nextInLineFetch.tableBucket);
         nextInLineFetch.drain();
-        return Collections.emptyList();
+        return null;
     }
 
     /**
@@ -307,7 +327,9 @@ abstract class AbstractLogFetchCollector<T, R> {
     protected abstract int recordCount(List<T> fetchedRecords);
 
     protected abstract R toResult(
-            Map<TableBucket, List<T>> fetchedRecords, Map<TableBucket, Long> consumedUpToOffsets);
+            Map<TableBucket, List<T>> fetchedRecords,
+            Map<TableBucket, Long> consumedUpToOffsets,
+            Set<TableBucket> finishedBuckets);
 
     /**
      * Release resources held by fetched records on failure. The default implementation is a no-op,

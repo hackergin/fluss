@@ -30,6 +30,7 @@ import javax.annotation.concurrent.ThreadSafe;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** Collects Arrow batches from completed fetches. */
 @ThreadSafe
@@ -62,8 +63,9 @@ public class ArrowLogFetchCollector
     @Override
     protected ArrowScanRecords toResult(
             Map<TableBucket, List<ArrowBatchData>> fetchedRecords,
-            Map<TableBucket, Long> consumedUpToOffsets) {
-        return new ArrowScanRecords(fetchedRecords, consumedUpToOffsets);
+            Map<TableBucket, Long> consumedUpToOffsets,
+            Set<TableBucket> finishedBuckets) {
+        return new ArrowScanRecords(fetchedRecords, consumedUpToOffsets, finishedBuckets);
     }
 
     @Override

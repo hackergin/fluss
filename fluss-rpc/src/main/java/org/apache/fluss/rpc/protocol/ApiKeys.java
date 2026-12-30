@@ -140,7 +140,8 @@ public enum ApiKeys {
     COMMIT_BULK_LOAD(1079, 0, 0, PUBLIC),
     ABORT_BULK_LOAD(1080, 0, 0, PUBLIC),
     GET_BULK_LOAD_INFO(1081, 0, 0, PUBLIC),
-    LIST_IN_PROGRESS_BULK_LOADS(1082, 0, 0, PUBLIC);
+    LIST_IN_PROGRESS_BULK_LOADS(1082, 0, 0, PUBLIC),
+    FREEZE_PARTITION(1086, 0, 0, PUBLIC);
 
     private static final Map<Integer, ApiKeys> ID_TO_TYPE =
             Arrays.stream(ApiKeys.values())

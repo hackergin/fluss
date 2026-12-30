@@ -24,9 +24,13 @@ import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrResultForBucket;
+import org.apache.fluss.server.log.FetchParams;
+import org.apache.fluss.server.utils.ServerRpcMessageUtils;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.lake.LakeTableHelper;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
@@ -36,8 +40,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.time.Duration;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
 import static org.apache.fluss.record.TestData.DATA1;
@@ -50,6 +57,8 @@ import static org.apache.fluss.server.coordinator.CoordinatorContext.INITIAL_COO
 import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_LEADER_EPOCH;
 import static org.apache.fluss.testutils.DataTestUtils.genKvRecordBatch;
 import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsByObject;
+import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsWithWriterId;
+import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -78,6 +87,81 @@ class FrozenPartitionTest extends ReplicaTestBase {
 
         assertThat(notifyRole(bucket, LeaderAndIsr.NO_LEADER, INITIAL_LEADER_EPOCH + 1, false))
                 .isNull();
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {0L, 5L})
+    void testEmptyFrozenBucketReportsCompletion(long startOffset) throws Exception {
+        TableBucket bucket = makeTableBucket(true);
+        makeLogTableAsLeader(bucket, true);
+        if (startOffset > 0) {
+            replicaManager.getReplicaOrException(bucket).truncateFullyAndStartAt(startOffset);
+        }
+        assertThat(notifyLeader(bucket, true)).isEqualTo(startOffset);
+        FetchLogResultForBucket result =
+                fetch(bucket, new FetchParams(-1, 1024), FetchParams.FETCH_FROM_EARLIEST_OFFSET);
+        assertThat(result.getHighWatermark()).isEqualTo(startOffset);
+        assertThat(result.isFrozenAndDrained()).isTrue();
+        assertThat(
+                        ServerRpcMessageUtils.makeFetchLogResponse(
+                                        Collections.singletonMap(bucket, result))
+                                .getTablesRespsList()
+                                .get(0)
+                                .getBucketsRespsList()
+                                .get(0)
+                                .getLogStartOffset())
+                .isEqualTo(startOffset);
+    }
+
+    @Test
+    void testFrozenBucketDrainsAfterFollowerCatchesUp() throws Exception {
+        TableBucket bucket = makeTableBucket(true);
+        int follower = TABLET_SERVER_ID + 1;
+        List<Integer> replicas = Arrays.asList(TABLET_SERVER_ID, follower);
+        makeLogTableAsLeader(bucket, replicas, replicas, true);
+        Replica replica = replicaManager.getReplicaOrException(bucket);
+        replica.appendRecordsToLeader(genMemoryLogRecordsWithWriterId(DATA1, 100L, 0, 0L), 1);
+        long end = replica.getLocalLogEndOffset();
+        assertThat(
+                        notifyRole(
+                                DATA1_PHYSICAL_TABLE_PATH_PA_2024,
+                                bucket,
+                                TABLET_SERVER_ID,
+                                INITIAL_LEADER_EPOCH,
+                                true,
+                                replicas))
+                .isEqualTo(end);
+        assertThat(replica.getLogHighWatermark()).isLessThan(end);
+        assertThat(fetch(bucket, new FetchParams(-1, 1024), 0).isFrozenAndDrained()).isFalse();
+        assertThatThrownBy(
+                        () ->
+                                replica.appendRecordsToLeader(
+                                        genMemoryLogRecordsWithWriterId(DATA1, 100L, 0, 0L), 1))
+                .isInstanceOf(PartitionFrozenException.class);
+
+        fetch(bucket, new FetchParams(follower, 1024), end);
+        assertThat(replica.getLogHighWatermark()).isEqualTo(end);
+        assertThat(replica.frozenLogStartOffsetAt(0)).isEqualTo(-1L);
+        assertThat(fetch(bucket, new FetchParams(follower, 1024), end).isFrozenAndDrained())
+                .isFalse();
+        FetchLogResultForBucket result = fetch(bucket, new FetchParams(-1, 1024), 0);
+        assertThat(result.isFrozenAndDrained()).isTrue();
+        assertThat(result.getHighWatermark()).isEqualTo(end);
+    }
+
+    private FetchLogResultForBucket fetch(TableBucket bucket, FetchParams params, long offset) {
+        CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> response =
+                new CompletableFuture<>();
+        replicaManager.fetchLogRecords(
+                params,
+                Collections.singletonMap(
+                        bucket, new FetchReqInfo(bucket.getTableId(), offset, 1024)),
+                null,
+                response::complete);
+        assertThat(response).isDone();
+        FetchLogResultForBucket result = response.join().get(bucket);
+        assertThat(result.failed()).isFalse();
+        return result;
     }
 
     @Test
@@ -116,9 +200,22 @@ class FrozenPartitionTest extends ReplicaTestBase {
     }
 
     @Test
-    void testFrozenPrimaryKeyPartitionRejectsUpserts() throws Exception {
+    void testEmptyFrozenPrimaryKeyBucketReportsCompletion() throws Exception {
         TableBucket bucket = makeTableBucket(true, true);
         makeKvTableAsLeader(bucket, DATA1_TABLE_PATH_PK, INITIAL_LEADER_EPOCH, true);
+        assertThat(notifyLeader(bucket, true)).isZero();
+        FetchLogResultForBucket result = fetch(bucket, new FetchParams(-1, 1024), 0);
+        assertThat(result.getHighWatermark()).isZero();
+        assertThat(result.isFrozenAndDrained()).isTrue();
+    }
+
+    @Test
+    void testFrozenPrimaryKeyPartitionRejectsUpserts() throws Exception {
+        TableBucket bucket = makeTableBucket(true, true);
+        int follower = TABLET_SERVER_ID + 1;
+        List<Integer> replicas = Arrays.asList(TABLET_SERVER_ID, follower);
+        makeKvTableAsLeader(
+                bucket, DATA1_TABLE_PATH_PK, replicas, replicas, INITIAL_LEADER_EPOCH, true);
         Replica replica = replicaManager.getReplicaOrException(bucket);
         replica.putRecordsToLeader(
                 genKvRecordBatch(Tuple2.of("k", new Object[] {1, "a"})),
@@ -127,7 +224,17 @@ class FrozenPartitionTest extends ReplicaTestBase {
                 1);
         long end = replica.getLocalLogEndOffset();
         assertThat(end).isPositive();
-        assertThat(notifyLeader(bucket, true)).isEqualTo(end);
+        assertThat(
+                        notifyRole(
+                                DATA1_PHYSICAL_TABLE_PATH_PK_PA_2024,
+                                bucket,
+                                TABLET_SERVER_ID,
+                                INITIAL_LEADER_EPOCH,
+                                true,
+                                replicas))
+                .isEqualTo(end);
+        assertThat(replica.getLogHighWatermark()).isLessThan(end);
+        assertThat(fetch(bucket, new FetchParams(-1, 1024), 0).isFrozenAndDrained()).isFalse();
         assertThatThrownBy(
                         () ->
                                 replica.putRecordsToLeader(
@@ -136,6 +243,18 @@ class FrozenPartitionTest extends ReplicaTestBase {
                                         MergeMode.DEFAULT,
                                         1))
                 .isInstanceOf(PartitionFrozenException.class);
+
+        fetch(bucket, new FetchParams(follower, 1024), end);
+        // Primary key buckets advance HW asynchronously after KV pre-write flush completes.
+        waitUntil(
+                () -> replica.getLogHighWatermark() == end,
+                Duration.ofSeconds(10),
+                "High watermark did not advance to frozen end offset " + end);
+        assertThat(fetch(bucket, new FetchParams(follower, 1024), end).isFrozenAndDrained())
+                .isFalse();
+        FetchLogResultForBucket result = fetch(bucket, new FetchParams(-1, 1024), 0);
+        assertThat(result.isFrozenAndDrained()).isTrue();
+        assertThat(result.getHighWatermark()).isEqualTo(end);
     }
 
     private Long notifyLeader(TableBucket bucket, boolean frozen) {
@@ -152,15 +271,26 @@ class FrozenPartitionTest extends ReplicaTestBase {
 
     private Long notifyRole(
             PhysicalTablePath path, TableBucket bucket, int leader, int epoch, boolean frozen) {
+        return notifyRole(
+                path, bucket, leader, epoch, frozen, Collections.singletonList(TABLET_SERVER_ID));
+    }
+
+    private Long notifyRole(
+            PhysicalTablePath path,
+            TableBucket bucket,
+            int leader,
+            int epoch,
+            boolean frozen,
+            List<Integer> replicas) {
         NotifyLeaderAndIsrData data =
                 new NotifyLeaderAndIsrData(
                         path,
                         bucket,
-                        Collections.singletonList(TABLET_SERVER_ID),
+                        replicas,
                         new LeaderAndIsr(
                                 leader,
                                 epoch,
-                                Collections.singletonList(TABLET_SERVER_ID),
+                                replicas,
                                 Collections.emptyList(),
                                 INITIAL_COORDINATOR_EPOCH,
                                 epoch),

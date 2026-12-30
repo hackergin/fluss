@@ -1555,6 +1555,22 @@ public final class Replica {
                                 tableBucket, frozen ? logTablet.localLogEndOffset() : null));
     }
 
+    long frozenLogStartOffsetAt(long highWatermark) {
+        // Replication may still be catching up after a freeze. Check the watermark returned in
+        // this fetch, since it may predate the final commit.
+        if (!frozen) {
+            return -1L;
+        }
+        return inReadLock(
+                leaderIsrUpdateLock,
+                () ->
+                        isLeader()
+                                        && highWatermark == logTablet.localLogEndOffset()
+                                        && highWatermark == logTablet.getHighWatermark()
+                                ? logTablet.logStartOffset()
+                                : -1L);
+    }
+
     public LogReadInfo fetchRecords(FetchParams fetchParams) throws IOException {
         if (fetchParams.projection() != null && logFormat != LogFormat.ARROW) {
             throw new InvalidColumnProjectionException(

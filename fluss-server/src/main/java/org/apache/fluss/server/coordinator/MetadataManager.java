@@ -1580,25 +1580,13 @@ public class MetadataManager {
     /** Deletes a partition using already resolved table metadata. */
     public void dropPartition(
             TableInfo table, ResolvedPartitionSpec partition, boolean ignoreIfNotExists) {
-        dropPartition(table, partition, ignoreIfNotExists, false);
-    }
-
-    /** Drops a partition and can leave frozen partitions for lake tiering to finish. */
-    boolean dropPartition(
-            TableInfo table,
-            ResolvedPartitionSpec partition,
-            boolean ignoreIfNotExists,
-            boolean skipFrozen) {
-        return inLock(
+        inLock(
                 partitionRegistrationLock,
-                () -> dropPartitionLocked(table, partition, ignoreIfNotExists, skipFrozen));
+                () -> dropPartitionLocked(table, partition, ignoreIfNotExists));
     }
 
-    private boolean dropPartitionLocked(
-            TableInfo table,
-            ResolvedPartitionSpec partition,
-            boolean ignoreIfNotExists,
-            boolean skipFrozen) {
+    private void dropPartitionLocked(
+            TableInfo table, ResolvedPartitionSpec partition, boolean ignoreIfNotExists) {
         TablePath tablePath = table.getTablePath();
         long tableId = table.getTableId();
         String partitionName = partition.getPartitionName();
@@ -1608,17 +1596,14 @@ public class MetadataManager {
         KeeperException.NoNodeException missing = null;
         if (registration != null) {
             checkTableGeneration(tablePath, tableId, registration.getTableId());
-            if (skipFrozen && registration.isFreezeRequested()) {
-                return false;
-            }
             try {
                 if (!indexed) {
                     zookeeperClient.deletePartition(tablePath, partitionName);
-                    return true;
+                    return;
                 }
                 if (zookeeperClient.deletePartitionWithTombstone(
                         tablePath, tableId, partitionName, registration.getPartitionId())) {
-                    return true;
+                    return;
                 }
             } catch (KeeperException.NoNodeException e) {
                 missing = e;
@@ -1640,7 +1625,6 @@ public class MetadataManager {
                             "Partition '%s' does not exist for table %s",
                             partition.getPartitionQualifiedName(), tablePath));
         }
-        return true;
     }
 
     /** Whether this table owns persistent deleted-partition metadata. */

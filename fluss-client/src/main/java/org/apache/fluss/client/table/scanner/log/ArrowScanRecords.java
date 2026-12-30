@@ -27,6 +27,7 @@ import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -47,6 +48,8 @@ public class ArrowScanRecords implements Iterable<ArrowBatchData>, AutoCloseable
     /** The exclusive upper bound of consumed offsets per polled bucket in this round. */
     private final Map<TableBucket, Long> consumedUpToOffsets;
 
+    private final Set<TableBucket> finishedBuckets;
+
     public ArrowScanRecords(Map<TableBucket, List<ArrowBatchData>> records) {
         this(records, Collections.emptyMap());
     }
@@ -54,6 +57,17 @@ public class ArrowScanRecords implements Iterable<ArrowBatchData>, AutoCloseable
     public ArrowScanRecords(
             Map<TableBucket, List<ArrowBatchData>> records,
             Map<TableBucket, Long> consumedUpToOffsets) {
+        this(records, consumedUpToOffsets, Collections.emptySet());
+    }
+
+    ArrowScanRecords(
+            Map<TableBucket, List<ArrowBatchData>> records,
+            Map<TableBucket, Long> consumedUpToOffsets,
+            Set<TableBucket> finishedBuckets) {
+        this.finishedBuckets =
+                finishedBuckets.isEmpty()
+                        ? Collections.emptySet()
+                        : Collections.unmodifiableSet(new HashSet<>(finishedBuckets));
         this.records = records;
         this.consumedUpToOffsets = consumedUpToOffsets;
     }
@@ -84,6 +98,15 @@ public class ArrowScanRecords implements Iterable<ArrowBatchData>, AutoCloseable
         return consumedUpToOffsets.get(bucket);
     }
 
+    Map<TableBucket, Long> consumedUpToOffsets() {
+        return consumedUpToOffsets;
+    }
+
+    /** Returns the buckets that reached their frozen end in this poll, including empty buckets. */
+    public Set<TableBucket> finishedBuckets() {
+        return finishedBuckets;
+    }
+
     /** Returns the total number of rows in all batches. */
     public int count() {
         int count = 0;
@@ -97,6 +120,16 @@ public class ArrowScanRecords implements Iterable<ArrowBatchData>, AutoCloseable
 
     public boolean isEmpty() {
         return records.isEmpty();
+    }
+
+    /**
+     * Returns {@code true} if this {@code ArrowScanRecords} carries any scanner progress.
+     *
+     * <p>A result may have progress even when {@link #isEmpty()} is {@code true}, for example when
+     * an empty frozen bucket finishes.
+     */
+    public boolean hasProgress() {
+        return !consumedUpToOffsets.isEmpty() || !finishedBuckets.isEmpty() || !records.isEmpty();
     }
 
     /** Closes all Arrow batches held by this container, releasing off-heap memory. */

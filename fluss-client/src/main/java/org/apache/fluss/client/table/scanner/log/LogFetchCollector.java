@@ -33,6 +33,7 @@ import javax.annotation.concurrent.ThreadSafe;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.BiPredicate;
 
 /* This file is based on source code of Apache Kafka Project (https://kafka.apache.org/), licensed by the Apache
@@ -83,7 +84,8 @@ public class LogFetchCollector extends AbstractLogFetchCollector<ScanRecord, Sca
     @Override
     protected ScanRecords toResult(
             Map<TableBucket, List<ScanRecord>> fetchedRecords,
-            Map<TableBucket, Long> consumedUpToOffsets) {
-        return new ScanRecords(fetchedRecords, consumedUpToOffsets);
+            Map<TableBucket, Long> consumedUpToOffsets,
+            Set<TableBucket> finishedBuckets) {
+        return new ScanRecords(fetchedRecords, consumedUpToOffsets, finishedBuckets);
     }
 }

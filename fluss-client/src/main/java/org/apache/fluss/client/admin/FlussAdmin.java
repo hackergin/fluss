@@ -90,6 +90,7 @@ import org.apache.fluss.rpc.messages.DropAclsRequest;
 import org.apache.fluss.rpc.messages.DropDatabaseRequest;
 import org.apache.fluss.rpc.messages.DropTableRequest;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
+import org.apache.fluss.rpc.messages.FreezePartitionRequest;
 import org.apache.fluss.rpc.messages.GetClusterHealthRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetDatabaseInfoRequest;
@@ -707,6 +708,24 @@ public class FlussAdmin implements Admin {
         return gateway.dropPartition(
                         makeDropPartitionRequest(tablePath, partitionSpec, ignoreIfNotExists))
                 .thenApply(r -> null);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public CompletableFuture<Void> freezePartition(TablePath tablePath, long partitionId) {
+        return getTableInfo(tablePath)
+                .thenCompose(
+                        table -> {
+                            if (!table.isPartitioned() || table.isIndexTable()) {
+                                throw new UnsupportedOperationException(
+                                        "Only regular partitioned tables support freezing.");
+                            }
+                            return gateway.freezePartition(
+                                    new FreezePartitionRequest()
+                                            .setTableId(table.getTableId())
+                                            .setPartitionId(partitionId));
+                        })
+                .thenApply(ignored -> null);
     }
 
     @Override

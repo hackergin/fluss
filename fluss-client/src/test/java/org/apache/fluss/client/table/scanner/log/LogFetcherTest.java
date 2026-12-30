@@ -66,6 +66,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
@@ -328,7 +329,7 @@ public class LogFetcherTest {
                 1, logFetcher.prepareFetchLogRequests(Collections.singletonList(tb1)).get(1));
 
         assertThat(metadataUpdater.getBucketLocation(tb1)).isNotPresent();
-        assertThat(logFetcher.collectFetch()).isEmpty();
+        assertThat(collectSuccessfulPoll()).isEmpty();
         assertThat(scannerStatus.getBucketOffset(tb1)).isEqualTo(fetchOffset);
 
         metadataUpdater.updateTableInfos(
@@ -338,7 +339,7 @@ public class LogFetcherTest {
         assertThat(getFetchLogData(retryRequest).get(tb1).getFetchOffset()).isEqualTo(fetchOffset);
         logFetcher.sendFetchRequest(1, retryRequest);
 
-        assertThat(logFetcher.collectFetch().records(tb1)).hasSize(DATA1.size());
+        assertThat(collectSuccessfulPoll().records(tb1)).hasSize(DATA1.size());
         assertThat(scannerStatus.getBucketOffset(tb1)).isEqualTo(fetchOffset + DATA1.size());
         long nettyMemoryAfter = UnpooledByteBufAllocator.DEFAULT.metric().usedDirectMemory();
         if (useDirectMemory) {
@@ -349,6 +350,64 @@ public class LogFetcherTest {
         logFetcher.close();
         assertThat(UnpooledByteBufAllocator.DEFAULT.metric().usedDirectMemory())
                 .isEqualTo(nettyMemoryBefore);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "4, 0, false, false",
+        "9, 0, true, false",
+        "9, 0, true, true",
+        LogScanner.EARLIEST_OFFSET + ", 0, false, false",
+        LogScanner.EARLIEST_OFFSET + ", 9, true, false"
+    })
+    void testEmptyFrozenFetchOnlyReportsProgressAtHighWatermark(
+            long offset, long startOffset, boolean finished, boolean prefetch) {
+        IOUtils.closeQuietly(logFetcher);
+        metadataUpdater =
+                initializeMetadataUpdater(
+                        new TestingTabletServerGateway() {
+                            @Override
+                            public CompletableFuture<FetchLogResponse> fetchLog(
+                                    FetchLogRequest request) {
+                                FetchLogResultForBucket result =
+                                        FetchLogResultForBucket.empty(tb1, 9L, -1L)
+                                                .asFrozenAndDrained(startOffset);
+                                return CompletableFuture.completedFuture(
+                                        makeFetchLogResponse(
+                                                Collections.singletonMap(tb1, result)));
+                            }
+                        });
+        logFetcher = createLogFetcher(new Configuration());
+        LogScannerStatus status = logFetcher.getLogScannerStatus();
+        if (prefetch) {
+            // The synchronous response must use the requested offset before the poll is published.
+            status.assignScanBuckets(Collections.singletonMap(tb1, 4L));
+            Map<TableBucket, Long> offsets = Collections.singletonMap(tb1, offset);
+            logFetcher.sendFetches(offsets, Collections.emptySet());
+            assertThat(status.getBucketOffset(tb1)).isEqualTo(4L);
+            status.completePoll(offsets, Collections.emptySet(), status.assignmentVersion());
+        } else {
+            status.assignScanBuckets(Collections.singletonMap(tb1, offset));
+            logFetcher.sendFetches();
+        }
+
+        ScanRecords records = collectSuccessfulPoll();
+        assertThat(records.hasProgress()).isEqualTo(finished);
+        if (finished) {
+            assertThat(records.finishedBuckets()).containsExactly(tb1);
+            assertThat(records.consumedUpToOffset(tb1)).isEqualTo(9L);
+        } else {
+            assertThat(records.finishedBuckets()).isEmpty();
+            assertThat(status.getBucketOffset(tb1)).isEqualTo(offset);
+        }
+    }
+
+    private ScanRecords collectSuccessfulPoll() {
+        LogScannerStatus status = logFetcher.getLogScannerStatus();
+        long version = status.assignmentVersion();
+        ScanRecords records = logFetcher.collectFetch();
+        status.completePoll(records.consumedUpToOffsets(), records.finishedBuckets(), version);
+        return records;
     }
 
     @Test

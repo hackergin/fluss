@@ -44,8 +44,13 @@ class ApiKeysTest {
     @Test
     void testApiKeyIdsAreContinuous() {
         int[] ids = Arrays.stream(ApiKeys.values()).mapToInt(api -> api.id).sorted().toArray();
-        // Reserve 0~999 for Kafka protocol compatibility.
-        assertThat(ids).containsExactly(IntStream.range(1000, 1000 + ids.length).toArray());
+        // This branch predates PUT_INDEX (1083), GET_DV_SNAPSHOT (1084), and 1085 on main.
+        assertThat(ids)
+                .containsExactly(
+                        IntStream.range(1000, 1000 + ids.length + 3)
+                                .filter(id -> id != 1083 && id != 1084 && id != 1085)
+                                .toArray());
+        assertThat(ApiKeys.FREEZE_PARTITION.id).isEqualTo((short) 1086);
     }
 
     @Test

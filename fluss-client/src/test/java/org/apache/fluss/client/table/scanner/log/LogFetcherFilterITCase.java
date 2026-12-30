@@ -315,7 +315,7 @@ public class LogFetcherFilterITCase extends ClientToServerITCaseBase {
                     retry(
                             Duration.ofSeconds(30),
                             () -> assertThat(logFetcher.hasAvailableFetches()).isTrue());
-                    logFetcher.collectFetch();
+                    poll();
 
                     // Verify that bucket 0's fetch offset has advanced past 0.
                     Long tb0Offset = logFetcher.getLogScannerStatus().getBucketOffset(tb0);
@@ -354,7 +354,7 @@ public class LogFetcherFilterITCase extends ClientToServerITCaseBase {
         logFetcher.sendFetches();
         retry(Duration.ofMinutes(1), () -> assertThat(logFetcher.hasAvailableFetches()).isTrue());
 
-        ScanRecords firstPoll = logFetcher.collectFetch();
+        ScanRecords firstPoll = poll();
         List<ScanRecord> firstRecords = firstPoll.records(tb0);
         assertThat(firstRecords).hasSize(2);
         assertThat(
@@ -366,7 +366,7 @@ public class LogFetcherFilterITCase extends ClientToServerITCaseBase {
 
         // This second poll must continue consuming the same in-buffer fetch instead of
         // being treated as stale and drained.
-        ScanRecords secondPoll = logFetcher.collectFetch();
+        ScanRecords secondPoll = poll();
         List<ScanRecord> secondRecords = secondPoll.records(tb0);
         assertThat(secondRecords).hasSize(2);
         assertThat(
@@ -417,7 +417,7 @@ public class LogFetcherFilterITCase extends ClientToServerITCaseBase {
         logFetcher.sendFetches();
         retry(Duration.ofMinutes(1), () -> assertThat(logFetcher.hasAvailableFetches()).isTrue());
 
-        ScanRecords firstPoll = logFetcher.collectFetch();
+        ScanRecords firstPoll = poll();
         List<ScanRecord> firstTb0 = firstPoll.records(tb0);
         List<ScanRecord> firstTb1 = firstPoll.records(tb1);
         assertThat(firstTb0.size() + firstTb1.size()).isEqualTo(2);
@@ -432,13 +432,21 @@ public class LogFetcherFilterITCase extends ClientToServerITCaseBase {
 
         // Core assertion: second poll should continue from the same bucket (tb0),
         // not drain it as stale and jump to tb1.
-        ScanRecords secondPoll = logFetcher.collectFetch();
+        ScanRecords secondPoll = poll();
         assertThat(secondPoll.records(firstActiveBucket)).hasSize(2);
         assertThat(secondPoll.records(firstInactiveBucket)).isEmpty();
         assertThat(logFetcher.getLogScannerStatus().getBucketOffset(firstActiveBucket))
                 .isEqualTo(4L);
         assertThat(logFetcher.getLogScannerStatus().getBucketOffset(firstInactiveBucket))
                 .isEqualTo(0L);
+    }
+
+    private ScanRecords poll() {
+        ScanRecords result = logFetcher.collectFetch();
+        LogScannerStatus status = logFetcher.getLogScannerStatus();
+        status.completePoll(
+                result.consumedUpToOffsets(), result.finishedBuckets(), status.assignmentVersion());
+        return result;
     }
 
     private LogFetcher createFetcherWithBuckets(Map<TableBucket, Long> scanBuckets) {

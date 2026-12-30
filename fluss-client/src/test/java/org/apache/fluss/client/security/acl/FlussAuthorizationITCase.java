@@ -41,6 +41,7 @@ import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
 import org.apache.fluss.exception.TableNotPartitionedException;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.DatabaseDescriptor;
+import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
@@ -476,6 +477,50 @@ public class FlussAuthorizationITCase {
         rootAdmin.createAcls(aclBindings).all().get();
         guestAdmin.createTable(data1TablePath, DATA1_TABLE_DESCRIPTOR, false).get();
         assertThat(rootAdmin.tableExists(data1TablePath).get()).isTrue();
+    }
+
+    @Test
+    void testFreezePartitionRequiresAlterPermission() throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "freeze_acl");
+        rootAdmin
+                .createTable(
+                        path,
+                        TableDescriptor.builder()
+                                .schema(DATA1_SCHEMA)
+                                .distributedBy(1)
+                                .partitionedBy("b")
+                                .build(),
+                        false)
+                .get();
+        rootAdmin
+                .createPartition(
+                        path, new PartitionSpec(Collections.singletonMap("b", "old")), false)
+                .get();
+        long id = rootAdmin.listPartitionInfos(path).get().get(0).getPartitionId();
+        FLUSS_CLUSTER_EXTENSION.waitUntilTablePartitionReady(
+                rootAdmin.getTableInfo(path).get().getTableId(), id);
+        ZooKeeperClient zk = FLUSS_CLUSTER_EXTENSION.getZooKeeperClient();
+        grantTablePermission(path, OperationType.DESCRIBE);
+        assertThatThrownBy(() -> guestAdmin.freezePartition(path, id).get())
+                .rootCause()
+                .isInstanceOf(AuthorizationException.class)
+                .hasMessageContaining("ALTER");
+        assertThat(zk.getPartition(path, "old").get().isFreezeRequested()).isFalse();
+
+        grantTablePermission(path, OperationType.ALTER);
+        guestAdmin.freezePartition(path, id).get();
+        assertThat(zk.getPartition(path, "old").get().isFreezeRequested()).isTrue();
+    }
+
+    private void grantTablePermission(TablePath path, OperationType operation) throws Exception {
+        List<AclBinding> bindings =
+                Collections.singletonList(
+                        new AclBinding(
+                                Resource.table(path),
+                                new AccessControlEntry(
+                                        guestPrincipal, "*", operation, PermissionType.ALLOW)));
+        rootAdmin.createAcls(bindings).all().get();
+        FLUSS_CLUSTER_EXTENSION.waitUntilAuthenticationSync(bindings, true);
     }
 
     @Test

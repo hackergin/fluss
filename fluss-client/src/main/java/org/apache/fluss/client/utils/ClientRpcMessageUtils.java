@@ -56,6 +56,7 @@ import org.apache.fluss.metadata.DatabaseChange;
 import org.apache.fluss.metadata.DatabaseSummary;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PartitionSpec;
+import org.apache.fluss.metadata.PartitionState;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableChange;
@@ -767,7 +768,11 @@ public class ClientRpcMessageUtils {
                                         // resolve to the table-level count here
                                         pbPartitionInfo.hasBucketCount()
                                                 ? pbPartitionInfo.getBucketCount()
-                                                : defaultBucketCount))
+                                                : defaultBucketCount,
+                                        pbPartitionInfo.hasPartitionState()
+                                                ? PartitionState.fromCode(
+                                                        pbPartitionInfo.getPartitionState())
+                                                : PartitionState.ACTIVE))
                 .collect(Collectors.toList());
     }
 

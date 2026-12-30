@@ -47,6 +47,7 @@ class DefaultCompletedFetch extends CompletedFetch {
             FetchLogResultForBucket fetchLogResultForBucket,
             LogRecordReadContext readContext,
             LogScannerStatus logScannerStatus,
+            long assignmentVersion,
             boolean isCheckCrc,
             Long fetchOffset,
             @Nullable ByteBuf parsedByteBuf) {
@@ -56,9 +57,12 @@ class DefaultCompletedFetch extends CompletedFetch {
                 fetchLogResultForBucket.getError(),
                 fetchLogResultForBucket.recordsOrEmpty().sizeInBytes(),
                 fetchLogResultForBucket.getHighWatermark(),
+                fetchLogResultForBucket.isFrozenAndDrained(),
+                fetchLogResultForBucket.getFrozenLogStartOffset(),
                 fetchLogResultForBucket.recordsOrEmpty().batches().iterator(),
                 readContext,
                 logScannerStatus,
+                assignmentVersion,
                 isCheckCrc,
                 fetchOffset,
                 fetchLogResultForBucket.getFilteredEndOffset());

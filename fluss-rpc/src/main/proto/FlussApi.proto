@@ -712,6 +712,14 @@ message DropPartitionRequest {
 
 message DropPartitionResponse {}
 
+// Address the physical partition so retries cannot freeze a same-name replacement.
+message FreezePartitionRequest {
+  required int64 table_id = 1;
+  required int64 partition_id = 2;
+}
+
+message FreezePartitionResponse {}
+
 // commit remote log manifest request and response
 message CommitRemoteLogManifestRequest {
   required int64 table_id = 1;
@@ -1253,7 +1261,8 @@ message PbFetchLogRespForBucket {
   optional int32 error_code = 3;
   optional string error_message = 4;
   optional int64 high_watermark = 5;
-  optional int64 log_start_offset = 6; // TODO now we don't introduce log start offset, but remain it in protobuf
+  // First retained offset for a frozen_and_drained bucket. Other responses use zero.
+  optional int64 log_start_offset = 6;
   optional PbRemoteLogFetchInfo remote_log_fetch_info = 7;
   optional bytes records = 8;
   // The offset the server scanned up to while filtering out batches, which may accompany a
@@ -1263,6 +1272,9 @@ message PbFetchLogRespForBucket {
   // The safe local log retention boundary confirmed by a committed KV snapshot. This is only
   // returned for KV follower fetches and is distinct from the physical log_start_offset.
   optional int64 min_retain_offset = 10;
+  // The serving leader is frozen and this response's high_watermark equals its log end.
+  // Fields 11 and 12 are used by index replication and sync_index_watermark on main.
+  optional bool frozen_and_drained = 13;
 }
 
 message PbPutKvReqForBucket {
@@ -1470,6 +1482,8 @@ message PbPartitionInfo {
   optional string remote_data_dir = 3;
   // the actual bucket count for this partition, used for per-partition bucket rescale
   optional int32 bucket_count = 4;
+  // PartitionState code. A missing field means ACTIVE.
+  optional int32 partition_state = 5;
 }
 
 message PbPartitionSpec {

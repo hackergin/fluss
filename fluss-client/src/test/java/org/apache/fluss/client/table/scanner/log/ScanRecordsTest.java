@@ -27,13 +27,16 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link ScanRecords}. */
 public class ScanRecordsTest {
@@ -103,6 +106,53 @@ public class ScanRecordsTest {
         assertThat(withRecords.hasProgress()).isTrue();
         assertThat(withRecords.buckets()).containsExactly(tb);
         assertThat(withRecords.consumedUpToOffset(tb)).isNull();
+    }
+
+    @Test
+    void testCompletionWithoutRecords() {
+        TableBucket bucket = new TableBucket(1L, 0);
+        Set<TableBucket> finished = new HashSet<>(Collections.singleton(bucket));
+        ScanRecords result =
+                new ScanRecords(
+                        Collections.emptyMap(), Collections.singletonMap(bucket, 0L), finished);
+        finished.clear();
+
+        assertThat(result.isEmpty()).isTrue();
+        assertThat(result.hasProgress()).isTrue();
+        assertThat(result.finishedBuckets()).containsExactly(bucket);
+        assertThat(result.consumedUpToOffset(bucket)).isZero();
+        assertThatThrownBy(() -> result.finishedBuckets().clear())
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThat(ScanRecords.EMPTY.finishedBuckets()).isEmpty();
+
+        Set<TableBucket> typedInput = new HashSet<>(Collections.singleton(bucket));
+        TypedScanRecords<Object> typed = new TypedScanRecords<>(Collections.emptyMap(), typedInput);
+        typedInput.clear();
+        assertThat(typed.finishedBuckets()).containsExactly(bucket);
+        assertThatThrownBy(() -> typed.finishedBuckets().clear())
+                .isInstanceOf(UnsupportedOperationException.class);
+
+        Set<TableBucket> multiInput = new HashSet<>(Collections.singleton(bucket));
+        MultiTableRecords multi =
+                new MultiTableRecords(
+                        Collections.emptyMap(), Collections.singletonMap(bucket, 0L), multiInput);
+        multiInput.clear();
+        assertThat(multi.hasProgress()).isTrue();
+        assertThat(multi.finishedBuckets()).containsExactly(bucket);
+        assertThatThrownBy(() -> multi.finishedBuckets().clear())
+                .isInstanceOf(UnsupportedOperationException.class);
+
+        Set<TableBucket> arrowInput = new HashSet<>(Collections.singleton(bucket));
+        ArrowScanRecords arrow =
+                new ArrowScanRecords(
+                        Collections.emptyMap(), Collections.singletonMap(bucket, 0L), arrowInput);
+        arrowInput.clear();
+        assertThat(arrow.isEmpty()).isTrue();
+        assertThat(arrow.hasProgress()).isTrue();
+        assertThat(arrow.finishedBuckets()).containsExactly(bucket);
+        assertThatThrownBy(() -> arrow.finishedBuckets().clear())
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThat(ArrowScanRecords.EMPTY.hasProgress()).isFalse();
     }
 
     /**

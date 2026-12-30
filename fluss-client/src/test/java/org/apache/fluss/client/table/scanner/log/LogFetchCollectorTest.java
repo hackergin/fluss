@@ -37,6 +37,8 @@ import org.apache.fluss.rpc.protocol.Errors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -91,6 +93,207 @@ public class LogFetchCollectorTest {
     }
 
     @Test
+    void testCompletionWaitsForBufferedRecordsAndIsReportedOnce() throws Exception {
+        TableBucket bucket = keepOnlyFirstBucket();
+        logFetchCollector =
+                new LogFetchCollector(
+                        logScannerStatus,
+                        new Configuration()
+                                .set(ConfigOptions.CLIENT_SCANNER_LOG_MAX_POLL_RECORDS, 3),
+                        new TestingMetadataUpdater(
+                                Collections.singletonMap(DATA1_TABLE_PATH, DATA1_TABLE_INFO)));
+        logFetchBuffer.add(
+                makeCompletedFetch(
+                        bucket,
+                        FetchLogResultForBucket.records(
+                                        bucket,
+                                        genMemoryLogRecordsByObject(DATA1.subList(0, 6)),
+                                        6L,
+                                        -1L,
+                                        -1L)
+                                .asFrozenAndDrained(0L),
+                        0L));
+
+        ScanRecords first = collectSuccessfulPoll();
+        assertThat(first.count()).isEqualTo(3);
+        assertThat(first.finishedBuckets()).isEmpty();
+        ScanRecords second = collectSuccessfulPoll();
+        assertThat(second.count()).isEqualTo(3);
+        assertThat(second.finishedBuckets()).isEmpty();
+        ScanRecords end = collectSuccessfulPoll();
+        assertThat(end.isEmpty()).isTrue();
+        assertThat(end.finishedBuckets()).containsExactly(bucket);
+        assertThat(end.consumedUpToOffset(bucket)).isEqualTo(6L);
+        assertThat(logScannerStatus.allConsumed().get(bucket).getOffset()).isEqualTo(6L);
+        assertThat(logScannerStatus.fetchableBuckets(ignored -> true)).doesNotContain(bucket);
+        ScanRecords later = collectSuccessfulPoll();
+        assertThat(later.hasProgress()).isFalse();
+        assertThat(later.finishedBuckets()).isEmpty();
+    }
+
+    @Test
+    void testEmptyFrozenBucketIgnoresStaleFetchAfterResubscription() {
+        TableBucket bucket = keepOnlyFirstBucket();
+        CompletedFetch stale = emptyFrozenFetch(bucket);
+        logScannerStatus.assignScanBuckets(Collections.singletonMap(bucket, 0L));
+        logFetchBuffer.add(stale);
+        ScanRecords discarded = collectSuccessfulPoll();
+        assertThat(discarded.hasProgress()).isFalse();
+        assertThat(discarded.finishedBuckets()).isEmpty();
+
+        logFetchBuffer.add(emptyFrozenFetch(bucket));
+        ScanRecords completed = collectSuccessfulPoll();
+        assertThat(completed.consumedUpToOffset(bucket)).isZero();
+        assertThat(completed.finishedBuckets()).containsExactly(bucket);
+
+        logScannerStatus.assignScanBuckets(Collections.singletonMap(bucket, 0L));
+        assertThat(logScannerStatus.fetchableBuckets(ignored -> true)).contains(bucket);
+        logFetchBuffer.add(emptyFrozenFetch(bucket));
+        ScanRecords resubscribed = collectSuccessfulPoll();
+        assertThat(resubscribed.finishedBuckets()).containsExactly(bucket);
+    }
+
+    @Test
+    void testEachPollReportsOnlyNewlyFinishedBuckets() {
+        TableBucket first = new TableBucket(DATA1_TABLE_ID, 0);
+        TableBucket second = new TableBucket(DATA1_TABLE_ID, 1);
+        TableBucket third = new TableBucket(DATA1_TABLE_ID, 2);
+        logFetchBuffer.add(emptyFrozenFetch(first));
+        logFetchBuffer.add(emptyFrozenFetch(second));
+        ScanRecords initial = collectSuccessfulPoll();
+        assertThat(initial.finishedBuckets()).containsExactlyInAnyOrder(first, second);
+        assertThat(logScannerStatus.allBucketsFinished()).isFalse();
+
+        logScannerStatus.unassignScanBuckets(Collections.singletonList(third));
+        assertThat(logScannerStatus.allBucketsFinished()).isTrue();
+        logScannerStatus.assignFromCommittedOffset(third);
+        assertThat(logScannerStatus.allBucketsFinished()).isFalse();
+        logScannerStatus.assignScanBuckets(
+                Collections.singletonMap(third, LogScanner.LATEST_OFFSET));
+        assertThat(logScannerStatus.allBucketsFinished()).isFalse();
+        logScannerStatus.assignScanBuckets(Collections.singletonMap(third, 0L));
+        logFetchBuffer.add(emptyFrozenFetch(third));
+        ScanRecords next = collectSuccessfulPoll();
+        assertThat(next.finishedBuckets()).containsExactly(third);
+        assertThat(logScannerStatus.allBucketsFinished()).isTrue();
+
+        logScannerStatus.unassignScanBuckets(Arrays.asList(first, second, third));
+        assertThat(initial.finishedBuckets()).containsExactlyInAnyOrder(first, second);
+        assertThat(logScannerStatus.allBucketsFinished()).isFalse();
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {0L, 5L})
+    void testEmptyFrozenBucketResolvesEarliestSentinel(long startOffset) {
+        TableBucket bucket = keepOnlyFirstBucket();
+        logScannerStatus.assignScanBuckets(
+                Collections.singletonMap(bucket, LogScanner.EARLIEST_OFFSET));
+        FetchLogResultForBucket result =
+                FetchLogResultForBucket.empty(bucket, startOffset, -1L)
+                        .asFrozenAndDrained(startOffset);
+        logFetchBuffer.add(makeCompletedFetch(bucket, result, LogScanner.EARLIEST_OFFSET));
+        ScanRecords completed = collectSuccessfulPoll();
+        assertThat(completed.finishedBuckets()).containsExactly(bucket);
+        assertThat(completed.consumedUpToOffset(bucket)).isEqualTo(startOffset);
+    }
+
+    @Test
+    void testEmptyResponseCannotSkipNonemptyFrozenLogFromEarliest() {
+        TableBucket bucket = keepOnlyFirstBucket();
+        logScannerStatus.assignScanBuckets(
+                Collections.singletonMap(bucket, LogScanner.EARLIEST_OFFSET));
+        logFetchBuffer.add(
+                makeCompletedFetch(
+                        bucket,
+                        FetchLogResultForBucket.empty(bucket, 5L, -1L).asFrozenAndDrained(0L),
+                        LogScanner.EARLIEST_OFFSET));
+        ScanRecords result = collectSuccessfulPoll();
+        assertThat(result.records(bucket)).isEmpty();
+        assertThat(result.finishedBuckets()).isEmpty();
+        assertThat(result.hasProgress()).isFalse();
+        assertThat(result.consumedUpToOffset(bucket)).isNull();
+        assertThat(logScannerStatus.getBucketOffset(bucket)).isEqualTo(LogScanner.EARLIEST_OFFSET);
+        assertThat(logScannerStatus.fetchableBuckets(ignored -> true)).contains(bucket);
+    }
+
+    @Test
+    void testConsecutiveResponsesUseThePositionFromThisPoll() {
+        TableBucket bucket = keepOnlyFirstBucket();
+        logFetchBuffer.add(
+                makeCompletedFetch(bucket, FetchLogResultForBucket.empty(bucket, 10L, 5L), 0L));
+        logFetchBuffer.add(
+                makeCompletedFetch(
+                        bucket,
+                        FetchLogResultForBucket.empty(bucket, 10L, 10L).asFrozenAndDrained(0L),
+                        5L));
+
+        ScanRecords result = logFetchCollector.collectFetch(logFetchBuffer);
+        assertThat(result.consumedUpToOffset(bucket)).isEqualTo(10L);
+        assertThat(result.finishedBuckets()).containsExactly(bucket);
+        assertThat(logScannerStatus.getBucketOffset(bucket)).isZero();
+    }
+
+    @Test
+    void testFilteredFetchFinishesOnlyAtTheDrainedHighWatermark() {
+        TableBucket bucket = keepOnlyFirstBucket();
+        logFetchBuffer.add(
+                makeCompletedFetch(
+                        bucket,
+                        FetchLogResultForBucket.empty(bucket, 10L, 5L).asFrozenAndDrained(0L),
+                        0L));
+        ScanRecords partial = collectSuccessfulPoll();
+        assertThat(partial.consumedUpToOffset(bucket)).isEqualTo(5L);
+        assertThat(partial.finishedBuckets()).isEmpty();
+
+        logFetchBuffer.add(
+                makeCompletedFetch(
+                        bucket,
+                        FetchLogResultForBucket.empty(bucket, 10L, 10L).asFrozenAndDrained(0L),
+                        5L));
+        ScanRecords end = collectSuccessfulPoll();
+        assertThat(end.consumedUpToOffset(bucket)).isEqualTo(10L);
+        assertThat(end.finishedBuckets()).containsExactly(bucket);
+    }
+
+    @Test
+    void testFilteredRecordsCanCompleteWithoutRows() throws Exception {
+        TableBucket bucket = keepOnlyFirstBucket();
+        logFetchCollector.setRecordFilter((ignored, record) -> false);
+        logFetchBuffer.add(
+                makeCompletedFetch(
+                        bucket,
+                        FetchLogResultForBucket.records(
+                                        bucket, genMemoryLogRecordsByObject(DATA1), 10L, -1L, -1L)
+                                .asFrozenAndDrained(0L),
+                        0L));
+        ScanRecords end = collectSuccessfulPoll();
+        assertThat(end.isEmpty()).isTrue();
+        assertThat(end.finishedBuckets()).containsExactly(bucket);
+        assertThat(end.consumedUpToOffset(bucket)).isEqualTo(10L);
+    }
+
+    @Test
+    void testOneCompletedBucketDoesNotInvalidateOtherBuckets() throws Exception {
+        TableBucket completed = new TableBucket(DATA1_TABLE_ID, 0);
+        TableBucket active = new TableBucket(DATA1_TABLE_ID, 1);
+        logFetchBuffer.add(emptyFrozenFetch(completed));
+        logFetchBuffer.add(
+                makeCompletedFetch(
+                        active,
+                        FetchLogResultForBucket.records(
+                                active, genMemoryLogRecordsByObject(DATA1), 10L, -1L, -1L),
+                        0L));
+        ScanRecords result = collectSuccessfulPoll();
+        assertThat(result.finishedBuckets()).containsExactly(completed);
+        assertThat(logScannerStatus.allBucketsFinished()).isFalse();
+        assertThat(result.records(active)).hasSize(10);
+        assertThat(logScannerStatus.getBucketOffset(active)).isEqualTo(10L);
+        assertThat(logScannerStatus.fetchableBuckets(ignored -> true))
+                .contains(active)
+                .doesNotContain(completed);
+    }
+
+    @Test
     void testFilteredRecordsRespectPollLimitAndAdvanceOffsets() throws Exception {
         TableBucket bucket = new TableBucket(DATA1_TABLE_ID, 0);
         logFetchCollector =
@@ -108,14 +311,14 @@ public class LogFetchCollectorTest {
                         0L);
         logFetchBuffer.add(fetch);
         logFetchCollector.setRecordFilter((ignored, record) -> false);
-        ScanRecords first = logFetchCollector.collectFetch(logFetchBuffer);
+        ScanRecords first = collectSuccessfulPoll();
         assertThat(first.records(bucket)).isEmpty();
         assertThat(first.consumedUpToOffset(bucket)).isEqualTo(3L);
         assertThat(first.hasProgress()).isTrue();
         assertThat(logScannerStatus.getBucketOffset(bucket)).isEqualTo(3L);
 
         logFetchCollector.setRecordFilter(null);
-        ScanRecords second = logFetchCollector.collectFetch(logFetchBuffer);
+        ScanRecords second = collectSuccessfulPoll();
         assertThat(second.records(bucket))
                 .extracting(ScanRecord::logOffset)
                 .containsExactly(3L, 4L, 5L);
@@ -141,7 +344,7 @@ public class LogFetchCollectorTest {
         assertThat(completedFetch.isInitialized()).isFalse();
 
         // Fetch the data and validate that we get all the records we want back.
-        ScanRecords bucketAndRecords = logFetchCollector.collectFetch(logFetchBuffer);
+        ScanRecords bucketAndRecords = collectSuccessfulPoll();
         assertThat(bucketAndRecords.buckets().size()).isEqualTo(1);
         assertThat(bucketAndRecords.records(tb).size()).isEqualTo(10);
 
@@ -164,7 +367,7 @@ public class LogFetchCollectorTest {
         assertThat(logScannerStatus.getBucketOffset(tb)).isEqualTo(10L);
 
         // Now attempt to collect more records from the fetch buffer.
-        bucketAndRecords = logFetchCollector.collectFetch(logFetchBuffer);
+        bucketAndRecords = collectSuccessfulPoll();
         assertThat(bucketAndRecords.buckets().size()).isEqualTo(0);
     }
 
@@ -269,17 +472,23 @@ public class LogFetchCollectorTest {
         CompletedFetch completedFetch = makeCompletedFetch(tb, result, 0L);
         logFetchBuffer.add(completedFetch);
 
-        ScanRecords firstPoll = collector.collectFetch(logFetchBuffer);
+        ScanRecords firstPoll = collectSuccessfulPoll(collector);
         assertThat(firstPoll.records(tb).size()).isEqualTo(2);
         assertThat(logScannerStatus.getBucketOffset(tb)).isEqualTo(2L);
         assertThat(logScannerStatus.recordsLag()).isEqualTo(8L);
         assertThat(completedFetch.isConsumed()).isFalse();
 
-        ScanRecords secondPoll = collector.collectFetch(logFetchBuffer);
+        ScanRecords secondPoll = collectSuccessfulPoll(collector);
         assertThat(secondPoll.records(tb).size()).isEqualTo(2);
         assertThat(logScannerStatus.getBucketOffset(tb)).isEqualTo(4L);
         assertThat(logScannerStatus.recordsLag()).isEqualTo(6L);
         assertThat(completedFetch.isConsumed()).isFalse();
+
+        // A new subscription at the same offset must discard the rest of the old fetch.
+        logScannerStatus.assignScanBuckets(Collections.singletonMap(tb, 4L));
+        assertThat(collectSuccessfulPoll(collector).hasProgress()).isFalse();
+        assertThat(logScannerStatus.getBucketOffset(tb)).isEqualTo(4L);
+        assertThat(completedFetch.isConsumed()).isTrue();
     }
 
     @Test
@@ -297,7 +506,7 @@ public class LogFetchCollectorTest {
         CompletedFetch completedFetch = makeCompletedFetch(tb, filteredEmpty, 0L);
         logFetchBuffer.add(completedFetch);
 
-        ScanRecords scanRecords = collector.collectFetch(logFetchBuffer);
+        ScanRecords scanRecords = collectSuccessfulPoll(collector);
         assertThat(scanRecords.records(tb)).isEmpty();
         assertThat(logScannerStatus.getBucketOffset(tb)).isEqualTo(20L);
         assertThat(completedFetch.isConsumed()).isTrue();
@@ -352,6 +561,30 @@ public class LogFetchCollectorTest {
                 .hasMessageContaining("INVALID_BUCKET_ROUTING");
     }
 
+    private ScanRecords collectSuccessfulPoll() {
+        return collectSuccessfulPoll(logFetchCollector);
+    }
+
+    private ScanRecords collectSuccessfulPoll(LogFetchCollector collector) {
+        long version = logScannerStatus.assignmentVersion();
+        ScanRecords records = collector.collectFetch(logFetchBuffer);
+        logScannerStatus.completePoll(
+                records.consumedUpToOffsets(), records.finishedBuckets(), version);
+        return records;
+    }
+
+    private TableBucket keepOnlyFirstBucket() {
+        logScannerStatus.unassignScanBuckets(
+                Arrays.asList(
+                        new TableBucket(DATA1_TABLE_ID, 1), new TableBucket(DATA1_TABLE_ID, 2)));
+        return new TableBucket(DATA1_TABLE_ID, 0);
+    }
+
+    private CompletedFetch emptyFrozenFetch(TableBucket bucket) {
+        return makeCompletedFetch(
+                bucket, FetchLogResultForBucket.empty(bucket, 0L, -1L).asFrozenAndDrained(0L), 0L);
+    }
+
     private DefaultCompletedFetch makeCompletedFetch(
             TableBucket tableBucket, FetchLogResultForBucket resultForBucket, long offset) {
         return new DefaultCompletedFetch(
@@ -360,6 +593,7 @@ public class LogFetchCollectorTest {
                 resultForBucket,
                 readContext,
                 logScannerStatus,
+                logScannerStatus.assignmentVersion(),
                 true,
                 offset,
                 null);
@@ -422,21 +656,21 @@ public class LogFetchCollectorTest {
         logFetchBuffer.add(completedFetch);
 
         // Poll 1: should get 1 INSERT record (maxPollRecords=1)
-        ScanRecords poll1 = collector.collectFetch(logFetchBuffer);
+        ScanRecords poll1 = collectSuccessfulPoll(collector);
         List<ScanRecord> records1 = poll1.records(tb);
         assertThat(records1).hasSize(1);
         assertThat(records1.get(0).getChangeType()).isEqualTo(ChangeType.INSERT);
 
         // Poll 2: should get 2 records (-U and +U together) even though maxPollRecords=1,
         // because -U/+U must never be split.
-        ScanRecords poll2 = collector.collectFetch(logFetchBuffer);
+        ScanRecords poll2 = collectSuccessfulPoll(collector);
         List<ScanRecord> records2 = poll2.records(tb);
         assertThat(records2).hasSize(2);
         assertThat(records2.get(0).getChangeType()).isEqualTo(ChangeType.UPDATE_BEFORE);
         assertThat(records2.get(1).getChangeType()).isEqualTo(ChangeType.UPDATE_AFTER);
 
         // Poll 3: should get the last INSERT record
-        ScanRecords poll3 = collector.collectFetch(logFetchBuffer);
+        ScanRecords poll3 = collectSuccessfulPoll(collector);
         List<ScanRecord> records3 = poll3.records(tb);
         assertThat(records3).hasSize(1);
         assertThat(records3.get(0).getChangeType()).isEqualTo(ChangeType.INSERT);

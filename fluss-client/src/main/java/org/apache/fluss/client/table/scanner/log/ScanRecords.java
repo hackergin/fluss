@@ -17,6 +17,7 @@
 
 package org.apache.fluss.client.table.scanner.log;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.metadata.TableBucket;
@@ -25,6 +26,7 @@ import org.apache.fluss.utils.AbstractIterator;
 import javax.annotation.Nullable;
 
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -47,6 +49,8 @@ public class ScanRecords implements Iterable<ScanRecord> {
     /** The exclusive upper bound of consumed offsets per polled bucket in this round. */
     private final Map<TableBucket, Long> consumedUpToOffsets;
 
+    private final Set<TableBucket> finishedBuckets;
+
     public ScanRecords(Map<TableBucket, List<ScanRecord>> records) {
         this(records, Collections.emptyMap());
     }
@@ -54,8 +58,21 @@ public class ScanRecords implements Iterable<ScanRecord> {
     public ScanRecords(
             Map<TableBucket, List<ScanRecord>> records,
             Map<TableBucket, Long> consumedUpToOffsets) {
+        this(records, consumedUpToOffsets, Collections.emptySet());
+    }
+
+    /** Creates a poll result with the final offsets of newly finished buckets. */
+    @Internal
+    public ScanRecords(
+            Map<TableBucket, List<ScanRecord>> records,
+            Map<TableBucket, Long> consumedUpToOffsets,
+            Set<TableBucket> finishedBuckets) {
         this.records = withProgressOnlyBuckets(records, consumedUpToOffsets);
         this.consumedUpToOffsets = consumedUpToOffsets;
+        this.finishedBuckets =
+                finishedBuckets.isEmpty()
+                        ? Collections.emptySet()
+                        : Collections.unmodifiableSet(new HashSet<>(finishedBuckets));
     }
 
     /**
@@ -109,6 +126,22 @@ public class ScanRecords implements Iterable<ScanRecord> {
         return consumedUpToOffsets.get(bucket);
     }
 
+    Map<TableBucket, Long> consumedUpToOffsets() {
+        return consumedUpToOffsets;
+    }
+
+    /**
+     * Returns the immutable set of buckets that reached their frozen end in this poll, including
+     * buckets with no records. Each subscription reports completion once. For Primary Key tables
+     * this applies only to the changelog.
+     *
+     * <p>Process any records in this result before acting on completion. {@link
+     * #consumedUpToOffset(TableBucket)} gives the final offset of each finished bucket.
+     */
+    public Set<TableBucket> finishedBuckets() {
+        return finishedBuckets;
+    }
+
     /** The number of records for all buckets. */
     public int count() {
         int count = 0;
@@ -130,7 +163,7 @@ public class ScanRecords implements Iterable<ScanRecord> {
      * a bucket returns no materialized records but advances its consumed offset.
      */
     public boolean hasProgress() {
-        return count() > 0 || !consumedUpToOffsets.isEmpty();
+        return !consumedUpToOffsets.isEmpty() || !finishedBuckets.isEmpty() || count() > 0;
     }
 
     @Override

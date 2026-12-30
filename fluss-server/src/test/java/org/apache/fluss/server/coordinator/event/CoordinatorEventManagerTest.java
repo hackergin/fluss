@@ -252,15 +252,21 @@ class CoordinatorEventManagerTest {
     }
 
     @Test
-    void testShutdownRejectsQueuedMetadataReclamation() {
+    void testShutdownRejectsQueuedEventsWithResults() {
         CoordinatorMetricGroup metricGroup =
                 new CoordinatorMetricGroup(new TestingMetricRegistry(), "cluster1", "host", "0");
         CoordinatorEventManager manager = new CoordinatorEventManager(event -> {}, metricGroup);
         ReclaimTableBulkLoadMetadataEvent reclaim = new ReclaimTableBulkLoadMetadataEvent(1L, 0L);
         try {
-            // Leave the event thread unstarted so close drains the queued reclamation.
+            // Leave the event thread unstarted so close drains the queued events.
+            AccessContextEvent<Void> access = new AccessContextEvent<>(ignored -> null);
             manager.put(reclaim);
+            manager.put(access);
             manager.close();
+
+            assertThat(access.getResultFuture()).isCompletedExceptionally();
+            assertThatThrownBy(access.getResultFuture()::join)
+                    .hasCauseInstanceOf(NotCoordinatorLeaderException.class);
 
             assertThat(reclaim.getResultFuture()).isCompletedExceptionally();
             assertThatThrownBy(reclaim.getResultFuture()::join)

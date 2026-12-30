@@ -29,7 +29,8 @@ class BucketScanStatus {
     enum FetchState {
         AWAITING_COMMITTED_OFFSET,
         AWAITING_RESET,
-        FETCHING
+        FETCHING,
+        FINISHED
     }
 
     private final long assignmentVersion;
@@ -73,6 +74,10 @@ class BucketScanStatus {
 
     void setHighWatermark(long highWatermark) {
         this.highWatermark = highWatermark;
+    }
+
+    void finish() {
+        state = FetchState.FINISHED;
     }
 
     long nextAllowedResetMs() {

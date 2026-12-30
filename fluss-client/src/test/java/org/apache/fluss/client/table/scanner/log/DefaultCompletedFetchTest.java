@@ -707,6 +707,7 @@ public class DefaultCompletedFetchTest {
                                         tableInfo.getSchemaId(), tableInfo.getSchema()),
                                 new ChunkedAllocationManager.ChunkedFactory()),
                         logScannerStatus,
+                        logScannerStatus.assignmentVersion(),
                         true,
                         fetchOffset,
                         null);
@@ -774,6 +775,7 @@ public class DefaultCompletedFetchTest {
                                 testingSchemaGetter,
                                 chunkedFactory),
                         logScannerStatus,
+                        logScannerStatus.assignmentVersion(),
                         checkCrcs,
                         offset,
                         null);

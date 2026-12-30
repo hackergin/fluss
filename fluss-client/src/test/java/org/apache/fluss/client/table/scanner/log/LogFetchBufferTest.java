@@ -344,6 +344,7 @@ public class LogFetchBufferTest {
                         tableBucket, genMemoryLogRecordsByObject(DATA1), 10L, -1L, -1L),
                 readContext,
                 logScannerStatus,
+                logScannerStatus.assignmentVersion(),
                 true,
                 0L,
                 null);

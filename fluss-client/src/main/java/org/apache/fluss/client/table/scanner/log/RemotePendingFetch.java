@@ -36,9 +36,11 @@ class RemotePendingFetch implements PendingFetch {
     private final int posInLogSegment;
     private final long fetchOffset;
     private final long highWatermark;
+    private final boolean frozenAndDrained;
     private final LogRecordReadContext readContext;
     private final LogScannerStatus logScannerStatus;
     private final boolean isCheckCrc;
+    private final long assignmentVersion;
 
     RemotePendingFetch(
             RemoteLogSegment remoteLogSegment,
@@ -47,18 +49,22 @@ class RemotePendingFetch implements PendingFetch {
             int posInLogSegment,
             long fetchOffset,
             long highWatermark,
+            boolean frozenAndDrained,
             LogRecordReadContext readContext,
             LogScannerStatus logScannerStatus,
-            boolean isCheckCrc) {
+            boolean isCheckCrc,
+            long assignmentVersion) {
         this.remoteLogSegment = remoteLogSegment;
         this.downloadFuture = downloadFuture;
         this.tablePath = tablePath;
         this.posInLogSegment = posInLogSegment;
         this.fetchOffset = fetchOffset;
         this.highWatermark = highWatermark;
+        this.frozenAndDrained = frozenAndDrained;
         this.readContext = readContext;
         this.logScannerStatus = logScannerStatus;
         this.isCheckCrc = isCheckCrc;
+        this.assignmentVersion = assignmentVersion;
     }
 
     @Override
@@ -79,8 +85,10 @@ class RemotePendingFetch implements PendingFetch {
                 tablePath,
                 fileLogRecords,
                 highWatermark,
+                frozenAndDrained,
                 readContext,
                 logScannerStatus,
+                assignmentVersion,
                 isCheckCrc,
                 fetchOffset,
                 downloadFuture.getRecycleCallback());

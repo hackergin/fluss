@@ -65,6 +65,8 @@ import org.apache.fluss.rpc.messages.DropPartitionRequest;
 import org.apache.fluss.rpc.messages.DropPartitionResponse;
 import org.apache.fluss.rpc.messages.DropTableRequest;
 import org.apache.fluss.rpc.messages.DropTableResponse;
+import org.apache.fluss.rpc.messages.FreezePartitionRequest;
+import org.apache.fluss.rpc.messages.FreezePartitionResponse;
 import org.apache.fluss.rpc.messages.GetBulkLoadInfoRequest;
 import org.apache.fluss.rpc.messages.GetBulkLoadInfoResponse;
 import org.apache.fluss.rpc.messages.GetProducerOffsetsRequest;
@@ -166,6 +168,10 @@ public interface AdminGateway extends AdminReadOnlyGateway {
      */
     @RPC(api = ApiKeys.DROP_PARTITION)
     CompletableFuture<DropPartitionResponse> dropPartition(DropPartitionRequest request);
+
+    /** Persists the write fence for a physical partition without scheduling a drop. */
+    @RPC(api = ApiKeys.FREEZE_PARTITION)
+    CompletableFuture<FreezePartitionResponse> freezePartition(FreezePartitionRequest request);
 
     /**
      * create acls for a resource.

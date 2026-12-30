@@ -529,6 +529,23 @@ public interface Admin extends AutoCloseable {
             TablePath tablePath, PartitionSpec partitionSpec, boolean ignoreIfNotExists);
 
     /**
+     * Permanently freezes writes to a regular partition of a partitioned table. Freezing does not
+     * schedule deletion or change retention. Existing records remain readable while retained
+     * (including KV lookups and snapshot scans on Primary Key tables).
+     *
+     * <p>Bucket leaders apply the freeze asynchronously. Check {@link
+     * PartitionInfo#getPartitionState()} for the same partition ID via {@link
+     * #listPartitionInfos(TablePath)}. Both {@code FROZEN} and {@code FULLY_TIERED} confirm that
+     * all leaders reject new writes. Previously accepted writes may still commit. Retrying with the
+     * same partition ID is safe, including after a lost response.
+     *
+     * @param tablePath The path of the partitioned table.
+     * @param partitionId The physical partition ID from {@link #listPartitionInfos(TablePath)}.
+     * @return A future that completes once the coordinator has persisted the freeze request.
+     */
+    CompletableFuture<Void> freezePartition(TablePath tablePath, long partitionId);
+
+    /**
      * Get the latest kv snapshots of the given table asynchronously. A kv snapshot is a snapshot of
      * a bucket of a primary key table at a certain point in time. Therefore, there are at-most
      * {@code N} snapshots for a primary key table, {@code N} is the number of buckets.

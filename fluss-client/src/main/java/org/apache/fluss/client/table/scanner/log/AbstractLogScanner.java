@@ -45,6 +45,7 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 
 /**
  * Base class that centralizes the shared poll loop, lightweight single-thread guard, wakeup and
@@ -130,6 +131,10 @@ abstract class AbstractLogScanner<R> implements AutoCloseable {
      * </ul>
      */
     public final R poll(Duration timeout) {
+        return poll(timeout, this::toResult, emptyResult());
+    }
+
+    final <T> T poll(Duration timeout, Function<ScanRecords, T> resultMapper, T emptySentinel) {
         acquireAndEnsureOpen();
         try {
             long startNanos = System.nanoTime();
@@ -139,7 +144,7 @@ abstract class AbstractLogScanner<R> implements AutoCloseable {
             }
 
             if (!initializeCommittedOffsets(startNanos, timeoutNanos)) {
-                return emptyResult();
+                return emptySentinel;
             }
             maybeAutoCommit();
             invokeCompletedOffsetCommitCallbacks();
@@ -147,26 +152,32 @@ abstract class AbstractLogScanner<R> implements AutoCloseable {
             scannerMetricGroup.recordPollStart(System.currentTimeMillis());
             do {
                 logFetcher.resetPositionsIfNeeded();
+                long version = logScannerStatus.assignmentVersion();
                 ScanRecords scanRecords = pollForFetches();
                 if (!scanRecords.hasProgress()) {
+                    if (logScannerStatus.allBucketsFinished()) {
+                        return emptySentinel;
+                    }
                     try {
                         if (!logFetcher.awaitNotEmpty(startNanos + timeoutNanos)) {
                             // no data in buffer within the timeout
-                            return emptyResult();
+                            return emptySentinel;
                         }
                     } catch (WakeupException e) {
                         // wakeup() was called, return empty
-                        return emptyResult();
+                        return emptySentinel;
                     }
                 } else {
-                    // before returning the fetched records, send off the next round of fetches
-                    // to enable pipelining while the user is handling the current batch.
-                    logFetcher.sendFetches();
-                    return toResult(scanRecords);
+                    T result = resultMapper.apply(scanRecords);
+                    completePoll(
+                            scanRecords.consumedUpToOffsets(),
+                            scanRecords.finishedBuckets(),
+                            version);
+                    return result;
                 }
             } while (System.nanoTime() - startNanos < timeoutNanos);
 
-            return emptyResult();
+            return emptySentinel;
         } finally {
             release();
             scannerMetricGroup.recordPollEnd(System.currentTimeMillis());
@@ -193,6 +204,15 @@ abstract class AbstractLogScanner<R> implements AutoCloseable {
 
     /** Error message for {@link IllegalStateException} when no buckets are subscribed. */
     protected abstract String notSubscribedMessage();
+
+    /** Prefetch from the new positions before making them visible to offset commits. */
+    protected final void completePoll(
+            Map<TableBucket, Long> offsets, Set<TableBucket> finished, long version) {
+        if (version == logScannerStatus.assignmentVersion()) {
+            logFetcher.sendFetches(offsets, finished);
+        }
+        logScannerStatus.completePoll(offsets, finished, version);
+    }
 
     public final void wakeup() {
         logFetcher.wakeup();

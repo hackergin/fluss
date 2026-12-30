@@ -81,6 +81,7 @@ import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
@@ -236,9 +237,11 @@ class PaimonTieringITCase extends FlinkPaimonTieringTestBase {
         }
     }
 
-    @Test
-    void testDropExpiredPartitionOnlyAfterTiering() throws Exception {
-        TablePath tablePath = tableNames.tablePath(DEFAULT_DB, "retention_after_tiering");
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testDropExpiredPartitionOnlyAfterTiering(boolean manualFreeze) throws Exception {
+        TablePath tablePath =
+                tableNames.tablePath(DEFAULT_DB, "retention_after_tiering_" + manualFreeze);
         long tableId =
                 createPartitionedTable(
                                 tablePath,
@@ -253,6 +256,15 @@ class PaimonTieringITCase extends FlinkPaimonTieringTestBase {
         List<InternalRow> rows = Collections.singletonList(row(1, "v1", partition));
         writeRows(tablePath, rows, true);
 
+        ZooKeeperClient zk = FLUSS_CLUSTER_EXTENSION.getZooKeeperClient();
+        long partitionId = zk.getPartition(tablePath, partition).get().getPartitionId();
+        TableBucket bucket = new TableBucket(tableId, partitionId, 0);
+        if (manualFreeze) {
+            admin.freezePartition(tablePath, partitionId).get(30, TimeUnit.SECONDS);
+            PartitionRegistration retained = zk.getPartition(tablePath, partition).get();
+            assertThat(retained.isFreezeRequested()).isTrue();
+        }
+
         admin.alterTable(
                         tablePath,
                         Collections.singletonList(
@@ -261,15 +273,14 @@ class PaimonTieringITCase extends FlinkPaimonTieringTestBase {
                                         "0")),
                         false)
                 .get();
-        ZooKeeperClient zk = FLUSS_CLUSTER_EXTENSION.getZooKeeperClient();
         PartitionRegistration frozenPartition =
                 waitValue(
                         () ->
                                 zk.getPartition(tablePath, partition)
                                         .filter(PartitionRegistration::isFrozen),
                         Duration.ofMinutes(2),
-                        "Retention did not freeze the untiered partition");
-        TableBucket bucket = new TableBucket(tableId, frozenPartition.getPartitionId(), 0);
+                        "Partition was not frozen before tiering");
+        assertThat(frozenPartition.getPartitionId()).isEqualTo(partitionId);
         assertThatThrownBy(
                         () ->
                                 getLeaderReplica(bucket)

@@ -38,6 +38,7 @@ public class FetchLogResultForBucket extends ResultForBucket {
     private final long highWatermark;
     private final long filteredEndOffset;
     private final long minRetainOffset;
+    private final long frozenLogStartOffset;
 
     private FetchLogResultForBucket(
             TableBucket tableBucket,
@@ -46,6 +47,7 @@ public class FetchLogResultForBucket extends ResultForBucket {
             long highWatermark,
             long filteredEndOffset,
             long minRetainOffset,
+            long frozenLogStartOffset,
             ApiError error) {
         super(tableBucket, error);
         this.remoteLogFetchInfo = remoteLogFetchInfo;
@@ -53,6 +55,7 @@ public class FetchLogResultForBucket extends ResultForBucket {
         this.highWatermark = highWatermark;
         this.filteredEndOffset = filteredEndOffset;
         this.minRetainOffset = minRetainOffset;
+        this.frozenLogStartOffset = frozenLogStartOffset;
     }
 
     /** Creates a successful local fetch result. */
@@ -70,6 +73,7 @@ public class FetchLogResultForBucket extends ResultForBucket {
                 highWatermark,
                 filteredEndOffset,
                 minRetainOffset,
+                -1L,
                 ApiError.NONE);
     }
 
@@ -83,6 +87,7 @@ public class FetchLogResultForBucket extends ResultForBucket {
                 highWatermark,
                 -1L,
                 -1L,
+                -1L,
                 ApiError.NONE);
     }
 
@@ -90,12 +95,12 @@ public class FetchLogResultForBucket extends ResultForBucket {
     public static FetchLogResultForBucket empty(
             TableBucket tableBucket, long highWatermark, long filteredEndOffset) {
         return new FetchLogResultForBucket(
-                tableBucket, null, null, highWatermark, filteredEndOffset, -1L, ApiError.NONE);
+                tableBucket, null, null, highWatermark, filteredEndOffset, -1L, -1L, ApiError.NONE);
     }
 
     /** Creates a failed fetch result. */
     public static FetchLogResultForBucket error(TableBucket tableBucket, ApiError error) {
-        return new FetchLogResultForBucket(tableBucket, null, null, -1L, -1L, -1L, error);
+        return new FetchLogResultForBucket(tableBucket, null, null, -1L, -1L, -1L, -1L, error);
     }
 
     /**
@@ -153,5 +158,31 @@ public class FetchLogResultForBucket extends ResultForBucket {
     /** Returns the KV snapshot retention boundary included in this fetch result. */
     public long getMinRetainOffset() {
         return minRetainOffset;
+    }
+
+    /** Marks this response's high watermark as the serving leader's exclusive frozen end. */
+    public FetchLogResultForBucket asFrozenAndDrained(long logStartOffset) {
+        checkArgument(
+                succeeded() && highWatermark >= 0,
+                "A frozen end requires a successful fetch with a valid high watermark.");
+        return new FetchLogResultForBucket(
+                getTableBucket(),
+                remoteLogFetchInfo,
+                records,
+                highWatermark,
+                filteredEndOffset,
+                minRetainOffset,
+                logStartOffset,
+                getError());
+    }
+
+    /** Returns whether the serving leader froze the bucket and committed its entire log. */
+    public boolean isFrozenAndDrained() {
+        return frozenLogStartOffset >= 0;
+    }
+
+    /** Returns the first retained offset of a drained log, or -1 without a frozen end. */
+    public long getFrozenLogStartOffset() {
+        return frozenLogStartOffset;
     }
 }

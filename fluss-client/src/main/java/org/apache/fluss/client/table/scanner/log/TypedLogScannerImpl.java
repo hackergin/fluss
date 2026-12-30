@@ -28,6 +28,7 @@ import org.apache.fluss.types.RowType;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -51,9 +52,19 @@ public class TypedLogScannerImpl<T> implements TypedLogScanner<T> {
 
     @Override
     public TypedScanRecords<T> poll(Duration timeout) {
-        ScanRecords records = delegate.poll(timeout);
-        if (records == null || records.isEmpty()) {
+        if (delegate instanceof AbstractLogScanner<?>) {
+            return ((AbstractLogScanner<?>) delegate)
+                    .poll(timeout, this::convertRecords, TypedScanRecords.empty());
+        }
+        return convertRecords(delegate.poll(timeout));
+    }
+
+    private TypedScanRecords<T> convertRecords(ScanRecords records) {
+        if (records == null) {
             return TypedScanRecords.empty();
+        }
+        if (records.isEmpty()) {
+            return new TypedScanRecords<>(Collections.emptyMap(), records.finishedBuckets());
         }
         Map<TableBucket, List<TypedScanRecord<T>>> out = new HashMap<>();
         for (TableBucket bucket : records.buckets()) {
@@ -66,7 +77,7 @@ public class TypedLogScannerImpl<T> implements TypedLogScanner<T> {
             }
             out.put(bucket, converted);
         }
-        return new TypedScanRecords<>(out);
+        return new TypedScanRecords<>(out, records.finishedBuckets());
     }
 
     @Override

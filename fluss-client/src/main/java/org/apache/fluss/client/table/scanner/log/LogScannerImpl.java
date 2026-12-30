@@ -240,8 +240,12 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
             scannerMetricGroup.recordPollStart(System.currentTimeMillis());
             do {
                 logFetcher.resetPositionsIfNeeded();
+                long version = logScannerStatus.assignmentVersion();
                 ArrowScanRecords scanRecords = pollForRecordBatches();
-                if (scanRecords.isEmpty()) {
+                if (!scanRecords.hasProgress()) {
+                    if (logScannerStatus.allBucketsFinished()) {
+                        return scanRecords;
+                    }
                     try {
                         if (!logFetcher.awaitNotEmpty(startNanos + timeoutNanos)) {
                             return scanRecords;
@@ -250,7 +254,15 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
                         return scanRecords;
                     }
                 } else {
-                    logFetcher.sendFetches();
+                    try {
+                        completePoll(
+                                scanRecords.consumedUpToOffsets(),
+                                scanRecords.finishedBuckets(),
+                                version);
+                    } catch (RuntimeException failure) {
+                        scanRecords.close();
+                        throw failure;
+                    }
                     return scanRecords;
                 }
             } while (System.nanoTime() - startNanos < timeoutNanos);
@@ -264,7 +276,7 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
 
     private ArrowScanRecords pollForRecordBatches() {
         ArrowScanRecords scanRecords = logFetcher.collectArrowFetch();
-        if (!scanRecords.isEmpty()) {
+        if (scanRecords.hasProgress()) {
             return scanRecords;
         }
 

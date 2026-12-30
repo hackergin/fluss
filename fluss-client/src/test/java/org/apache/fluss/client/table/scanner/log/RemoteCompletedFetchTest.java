@@ -17,7 +17,9 @@
 
 package org.apache.fluss.client.table.scanner.log;
 
+import org.apache.fluss.client.metadata.TestingMetadataUpdater;
 import org.apache.fluss.client.table.scanner.ScanRecord;
+import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.CorruptMessageException;
 import org.apache.fluss.exception.FetchException;
 import org.apache.fluss.exception.LogDecodeException;
@@ -48,6 +50,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -60,10 +63,9 @@ import java.nio.channels.ClosedChannelException;
 import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V0;
@@ -97,12 +99,9 @@ class RemoteCompletedFetchTest {
     @BeforeEach
     void beforeEach() {
         tableInfo = DATA2_TABLE_INFO;
-        Map<TableBucket, Long> scanBuckets = new HashMap<>();
-        scanBuckets.put(new TableBucket(DATA2_TABLE_ID, 0), 0L);
-        scanBuckets.put(new TableBucket(DATA2_TABLE_ID, 1), 0L);
-        scanBuckets.put(new TableBucket(DATA2_TABLE_ID, 2), 0L);
         logScannerStatus = new LogScannerStatus();
-        logScannerStatus.assignScanBuckets(scanBuckets);
+        logScannerStatus.assignScanBuckets(
+                Collections.singletonMap(new TableBucket(DATA2_TABLE_ID, 0), 0L));
         schemaGetter = new TestingSchemaGetter(DEFAULT_SCHEMA_ID, DATA2_SCHEMA);
         remoteReadContext =
                 LogRecordReadContext.createArrowReadContext(
@@ -114,6 +113,76 @@ class RemoteCompletedFetchTest {
         if (remoteReadContext != null) {
             remoteReadContext.close();
             remoteReadContext = null;
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true, false", "false, false", "true, true"})
+    void testRemoteSegmentFinishesOnlyAtDrainedHighWatermark(
+            boolean lastSegment, boolean resubscribe) throws Exception {
+        TableBucket bucket = new TableBucket(DATA2_TABLE_ID, 0);
+        long end = DATA2.size();
+        long highWatermark = lastSegment ? end : end + 10L;
+        RemoteLogSegment segment =
+                RemoteLogSegment.Builder.builder()
+                        .tableBucket(bucket)
+                        .physicalTablePath(DATA2_PHYSICAL_TABLE_PATH)
+                        .remoteLogSegmentId(UUID.randomUUID())
+                        .remoteLogStartOffset(0L)
+                        .remoteLogEndOffset(end)
+                        .segmentSizeInBytes(Integer.MAX_VALUE)
+                        .build();
+        File file =
+                genRemoteLogSegmentFile(
+                        DATA2_ROW_TYPE, tempDir, segment, DATA2, 0L, LogFormat.ARROW);
+        AtomicBoolean recycled = new AtomicBoolean();
+        RemotePendingFetch pending =
+                new RemotePendingFetch(
+                        segment,
+                        new RemoteLogDownloadFuture(
+                                CompletableFuture.completedFuture(file), () -> recycled.set(true)),
+                        DATA2_TABLE_PATH,
+                        0,
+                        0L,
+                        highWatermark,
+                        true,
+                        remoteReadContext,
+                        logScannerStatus,
+                        true,
+                        logScannerStatus.assignmentVersion());
+
+        LogFetchCollector collector =
+                new LogFetchCollector(
+                        logScannerStatus,
+                        new Configuration(),
+                        new TestingMetadataUpdater(
+                                Collections.singletonMap(DATA2_TABLE_PATH, DATA2_TABLE_INFO)));
+        try (LogFetchBuffer buffer = new LogFetchBuffer()) {
+            if (resubscribe) {
+                // The original download must not complete a new assignment at the same offset.
+                logScannerStatus.assignScanBuckets(Collections.singletonMap(bucket, 0L));
+            }
+            buffer.add(pending.toCompletedFetch());
+            long version = logScannerStatus.assignmentVersion();
+            ScanRecords records = collector.collectFetch(buffer);
+            assertThat(logScannerStatus.getBucketOffset(bucket)).isZero();
+            logScannerStatus.completePoll(
+                    records.consumedUpToOffsets(), records.finishedBuckets(), version);
+            assertThat(recycled).isTrue();
+            if (resubscribe) {
+                assertThat(records.hasProgress()).isFalse();
+                assertThat(logScannerStatus.getBucketOffset(bucket)).isZero();
+                assertThat(records.finishedBuckets()).isEmpty();
+            } else {
+                assertThat(records.records(bucket)).hasSize(DATA2.size());
+                assertThat(records.consumedUpToOffset(bucket)).isEqualTo(end);
+                assertThat(logScannerStatus.allConsumed().get(bucket).getOffset()).isEqualTo(end);
+                if (lastSegment) {
+                    assertThat(records.finishedBuckets()).containsExactly(bucket);
+                } else {
+                    assertThat(records.finishedBuckets()).isEmpty();
+                }
+            }
         }
     }
 
@@ -181,8 +250,10 @@ class RemoteCompletedFetchTest {
                             DATA2_TABLE_PATH,
                             file,
                             10L,
+                            false,
                             context,
                             logScannerStatus,
+                            logScannerStatus.assignmentVersion(),
                             checkCrc,
                             0L,
                             () -> {});
@@ -466,6 +537,7 @@ class RemoteCompletedFetchTest {
                 DATA2_TABLE_PATH,
                 fileLogRecords,
                 10L,
+                false,
                 LogRecordReadContext.createReadContext(
                         tableInfo,
                         true,
@@ -474,6 +546,7 @@ class RemoteCompletedFetchTest {
                         schemaGetter,
                         new ChunkedAllocationManager.ChunkedFactory()),
                 logScannerStatus,
+                logScannerStatus.assignmentVersion(),
                 true,
                 fetchOffset,
                 recycle);

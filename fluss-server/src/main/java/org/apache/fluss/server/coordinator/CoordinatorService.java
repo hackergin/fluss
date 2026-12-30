@@ -128,6 +128,8 @@ import org.apache.fluss.rpc.messages.DropPartitionRequest;
 import org.apache.fluss.rpc.messages.DropPartitionResponse;
 import org.apache.fluss.rpc.messages.DropTableRequest;
 import org.apache.fluss.rpc.messages.DropTableResponse;
+import org.apache.fluss.rpc.messages.FreezePartitionRequest;
+import org.apache.fluss.rpc.messages.FreezePartitionResponse;
 import org.apache.fluss.rpc.messages.GetBulkLoadInfoRequest;
 import org.apache.fluss.rpc.messages.GetBulkLoadInfoResponse;
 import org.apache.fluss.rpc.messages.GetClusterHealthRequest;
@@ -389,6 +391,18 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         return "coordinator";
     }
 
+    /** {@inheritDoc} */
+    @Override
+    public CompletableFuture<FreezePartitionResponse> freezePartition(
+            FreezePartitionRequest request) {
+        long tableId = request.getTableId();
+        authorizeTable(OperationType.DESCRIBE, tableId);
+        authorizeTable(OperationType.ALTER, tableId);
+        return requireLeaderEventProcessor()
+                .freezePartition(tableId, request.getPartitionId())
+                .thenApply(ignored -> new FreezePartitionResponse());
+    }
+
     @Override
     public CompletableFuture<BeginBulkLoadResponse> beginBulkLoad(BeginBulkLoadRequest request) {
         TablePath path = toTablePath(request.getTablePath());
@@ -541,14 +555,14 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
             return processor;
         } catch (IllegalStateException e) {
             throw new NotCoordinatorLeaderException(
-                    "BulkLoad requires the current Coordinator leader.", e);
+                    "This operation requires the current Coordinator leader.", e);
         }
     }
 
     private void checkCoordinatorLeadership(CoordinatorEventProcessor coordinator) {
         if (!isLeader() || coordinator.getCoordinatorZkVersion() < 0) {
             throw new NotCoordinatorLeaderException(
-                    "BulkLoad requires the current Coordinator leader.");
+                    "This operation requires the current Coordinator leader.");
         }
     }
 

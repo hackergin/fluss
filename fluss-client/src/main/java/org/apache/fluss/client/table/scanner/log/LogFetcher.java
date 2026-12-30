@@ -42,7 +42,6 @@ import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.record.LogRecords;
-import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.remote.RemoteLogFetchInfo;
 import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
@@ -228,17 +227,21 @@ public class LogFetcher implements Closeable {
      * have an in-flight fetch or pending fetch data.
      */
     public void sendFetches() {
-        checkAndUpdateMetadata(fetchableBuckets());
+        sendFetches(Collections.emptyMap(), Collections.emptySet());
+    }
+
+    void sendFetches(Map<TableBucket, Long> offsets, Set<TableBucket> finished) {
+        checkAndUpdateMetadata(fetchableBuckets(finished));
         synchronized (this) {
             // Recompute after metadata update because response callbacks can populate the buffer.
             // Don't perform heavy I/O operations or synchronous waits here.
             Map<Integer, FetchLogRequest> fetchRequestMap =
-                    prepareFetchLogRequests(fetchableBuckets());
+                    prepareFetchLogRequests(fetchableBuckets(finished), offsets);
             fetchRequestMap.forEach(
                     (nodeId, fetchLogRequest) -> {
                         LOG.debug("Adding pending request for node id {}", nodeId);
                         nodesWithPendingFetchRequests.add(nodeId);
-                        sendFetchRequest(nodeId, fetchLogRequest);
+                        sendFetchRequest(nodeId, fetchLogRequest, offsets);
                     });
         }
     }
@@ -312,7 +315,13 @@ public class LogFetcher implements Closeable {
 
     @VisibleForTesting
     synchronized void sendFetchRequest(int destination, FetchLogRequest fetchLogRequest) {
-        FetchRequestContext fetchRequestContext = createFetchRequestContext(fetchLogRequest);
+        sendFetchRequest(destination, fetchLogRequest, Collections.emptyMap());
+    }
+
+    void sendFetchRequest(
+            int destination, FetchLogRequest fetchLogRequest, Map<TableBucket, Long> offsets) {
+        FetchRequestContext fetchRequestContext =
+                createFetchRequestContext(fetchLogRequest, offsets);
         // TODO cache the tablet server gateway.
         TabletServerGateway gateway = metadataUpdater.newTabletServerClientForNode(destination);
         if (gateway == null) {
@@ -346,7 +355,8 @@ public class LogFetcher implements Closeable {
         }
     }
 
-    private FetchRequestContext createFetchRequestContext(FetchLogRequest fetchLogRequest) {
+    private FetchRequestContext createFetchRequestContext(
+            FetchLogRequest fetchLogRequest, Map<TableBucket, Long> offsets) {
         Map<Long, TableReadContext> requestedTableContexts = new HashMap<>();
         Set<Long> tableIdsInFetchRequest = new HashSet<>();
         Set<TablePartition> tablePartitionsInFetchRequest = new HashSet<>();
@@ -373,6 +383,7 @@ public class LogFetcher implements Closeable {
         }
         return new FetchRequestContext(
                 logScannerStatus.assignmentVersion(),
+                offsets,
                 requestedTableContexts,
                 new TableOrPartitions(
                         tableIdsInFetchRequest.isEmpty() ? null : tableIdsInFetchRequest,
@@ -470,6 +481,8 @@ public class LogFetcher implements Closeable {
                         LOG.debug("Ignoring fetch response for a previous assignment of {}.", tb);
                         continue;
                     }
+                    // A prefetched response can arrive before poll publishes its offsets.
+                    fetchOffset = fetchRequestContext.offsets.getOrDefault(tb, fetchOffset);
                     FetchLogResultForBucket fetchResultForBucket =
                             getFetchLogResultForBucket(tb, tablePathForResp, respForBucket);
 
@@ -485,13 +498,19 @@ public class LogFetcher implements Closeable {
                                 trc,
                                 fetchResultForBucket.remoteLogFetchInfo(),
                                 fetchOffset,
-                                fetchResultForBucket.getHighWatermark());
+                                fetchResultForBucket.getHighWatermark(),
+                                fetchResultForBucket.isFrozenAndDrained(),
+                                fetchRequestContext.assignmentVersion);
                     } else {
                         LogRecords logRecords = fetchResultForBucket.recordsOrEmpty();
-                        boolean hasRecords = !MemoryLogRecords.EMPTY.equals(logRecords);
+                        boolean hasRecords = logRecords.sizeInBytes() > 0;
                         if (hasRecords
                                 || fetchResultForBucket.getErrorCode() != Errors.NONE.code()
-                                || fetchResultForBucket.hasFilteredEndOffset()) {
+                                || fetchResultForBucket.hasFilteredEndOffset()
+                                || shouldQueueEmptyFetch(
+                                        fetchResultForBucket,
+                                        fetchOffset,
+                                        respForBucket.hasRecords())) {
                             // Retain the parsed buffer so it stays alive while
                             // this CompletedFetch's records are being consumed.
                             if (hasRecords && parsedByteBuf != null) {
@@ -504,6 +523,7 @@ public class LogFetcher implements Closeable {
                                             fetchResultForBucket,
                                             trc.readContext,
                                             logScannerStatus,
+                                            fetchRequestContext.assignmentVersion,
                                             // skipping CRC check if projection push downed as
                                             // the data is pruned
                                             isCheckCrcs,
@@ -523,6 +543,20 @@ public class LogFetcher implements Closeable {
             LOG.debug("Removing pending request for node: {}", destination);
             nodesWithPendingFetchRequests.remove(destination);
         }
+    }
+
+    private static boolean shouldQueueEmptyFetch(
+            FetchLogResultForBucket result, long fetchOffset, boolean hasRecordsField) {
+        if (!result.isFrozenAndDrained()) {
+            // Preserve the ordinary poll wakeup for an explicit zero-length records field.
+            return hasRecordsField;
+        }
+        // A different bucket may have used up the request's byte budget.
+        long offset =
+                fetchOffset == LogScanner.EARLIEST_OFFSET
+                        ? result.getFrozenLogStartOffset()
+                        : fetchOffset;
+        return offset == result.getHighWatermark();
     }
 
     private void handleFetchLogExceptionForBucket(TableBucket tb, int destination, ApiError error) {
@@ -553,7 +587,9 @@ public class LogFetcher implements Closeable {
             TableReadContext tableReadContext,
             RemoteLogFetchInfo remoteLogFetchInfo,
             long firstFetchOffset,
-            long highWatermark) {
+            long highWatermark,
+            boolean frozenAndDrained,
+            long assignmentVersion) {
         checkNotNull(remoteLogFetchInfo);
         FsPath remoteLogTabletDir = new FsPath(remoteLogFetchInfo.remoteLogTabletDir());
         List<RemoteLogSegment> remoteLogSegments = remoteLogFetchInfo.remoteLogSegmentList();
@@ -575,9 +611,11 @@ public class LogFetcher implements Closeable {
                             posInLogSegment,
                             fetchOffset,
                             highWatermark,
+                            frozenAndDrained,
                             tableReadContext.remoteReadContext,
                             logScannerStatus,
-                            isCheckCrcs);
+                            isCheckCrcs,
+                            assignmentVersion);
             logFetchBuffer.pend(pendingFetch);
             downloadFuture.whenComplete(
                     (throwable) -> logFetchBuffer.tryComplete(segment.tableBucket(), throwable));
@@ -586,9 +624,14 @@ public class LogFetcher implements Closeable {
 
     @VisibleForTesting
     Map<Integer, FetchLogRequest> prepareFetchLogRequests(List<TableBucket> fetchableBuckets) {
+        return prepareFetchLogRequests(fetchableBuckets, Collections.emptyMap());
+    }
+
+    private Map<Integer, FetchLogRequest> prepareFetchLogRequests(
+            List<TableBucket> fetchableBuckets, Map<TableBucket, Long> offsets) {
         Map<Integer, List<PbFetchLogReqForTable>> fetchReqsByLeader = new HashMap<>();
         for (TableBucket tb : fetchableBuckets) {
-            Long offset = logScannerStatus.getBucketOffset(tb);
+            Long offset = offsets.getOrDefault(tb, logScannerStatus.getBucketOffset(tb));
             if (offset == null) {
                 LOG.debug(
                         "Skipping fetch request for bucket {} because the bucket has been "
@@ -682,7 +725,7 @@ public class LogFetcher implements Closeable {
         return fetchLogRequests;
     }
 
-    private List<TableBucket> fetchableBuckets() {
+    private List<TableBucket> fetchableBuckets(Set<TableBucket> finished) {
         // This is the set of buckets we have in our buffer
         Set<TableBucket> exclude = logFetchBuffer.bufferedBuckets();
 
@@ -690,7 +733,8 @@ public class LogFetcher implements Closeable {
             return Collections.emptyList();
         }
 
-        return logScannerStatus.fetchableBuckets(tableBucket -> !exclude.contains(tableBucket));
+        return logScannerStatus.fetchableBuckets(
+                tableBucket -> !exclude.contains(tableBucket) && !finished.contains(tableBucket));
     }
 
     private Integer getTableBucketLeader(TableBucket tableBucket) {
@@ -738,14 +782,17 @@ public class LogFetcher implements Closeable {
     /** Request-scoped context snapshot. */
     private static class FetchRequestContext {
         private final long assignmentVersion;
+        private final Map<TableBucket, Long> offsets;
         private final Map<Long, TableReadContext> requestedTableContexts;
         private final TableOrPartitions tableOrPartitions;
 
         private FetchRequestContext(
                 long assignmentVersion,
+                Map<TableBucket, Long> offsets,
                 Map<Long, TableReadContext> requestedTableContexts,
                 TableOrPartitions tableOrPartitions) {
             this.assignmentVersion = assignmentVersion;
+            this.offsets = offsets;
             this.requestedTableContexts = requestedTableContexts;
             this.tableOrPartitions = tableOrPartitions;
         }

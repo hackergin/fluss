@@ -43,8 +43,10 @@ class RemoteCompletedFetch extends CompletedFetch {
             TablePath tablePath,
             FileLogRecords fileLogRecords,
             long highWatermark,
+            boolean frozenAndDrained,
             LogRecordReadContext readContext,
             LogScannerStatus logScannerStatus,
+            long assignmentVersion,
             boolean isCheckCrc,
             long fetchOffset,
             Runnable recycleCallback) {
@@ -54,9 +56,12 @@ class RemoteCompletedFetch extends CompletedFetch {
                 ApiError.NONE,
                 fileLogRecords.sizeInBytes(),
                 highWatermark,
+                frozenAndDrained,
+                -1L,
                 fileLogRecords.batches().iterator(),
                 readContext,
                 logScannerStatus,
+                assignmentVersion,
                 isCheckCrc,
                 fetchOffset,
                 CompletedFetch.NO_FILTERED_END_OFFSET);

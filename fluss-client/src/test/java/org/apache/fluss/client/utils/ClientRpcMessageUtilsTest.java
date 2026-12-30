@@ -26,6 +26,7 @@ import org.apache.fluss.memory.PreAllocatedPagedOutputView;
 import org.apache.fluss.metadata.BucketInfo;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.PartitionInfo;
+import org.apache.fluss.metadata.PartitionState;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableChange;
@@ -429,6 +430,31 @@ class ClientRpcMessageUtilsTest {
         assertThat(withoutBucketCount.getPartitionName()).isEqualTo("20240102");
         assertThat(withoutBucketCount.getRemoteDataDir()).isNull();
         assertThat(withoutBucketCount.getBucketCount()).isEqualTo(4);
+        assertThat(withoutBucketCount.getPartitionState()).isEqualTo(PartitionState.ACTIVE);
+    }
+
+    @Test
+    void testToPartitionInfosDecodesPartitionState() {
+        ListPartitionInfosResponse response = new ListPartitionInfosResponse();
+        for (int code = 0; code <= 3; code++) {
+            response.addPartitionsInfo()
+                    .copyFrom(makePbPartitionInfo(code, "p" + code, null, 1))
+                    .setPartitionState(code);
+        }
+        assertThat(ClientRpcMessageUtils.toPartitionInfos(response, -1))
+                .extracting(PartitionInfo::getPartitionState)
+                .containsExactly(
+                        PartitionState.ACTIVE,
+                        PartitionState.FREEZING,
+                        PartitionState.FROZEN,
+                        PartitionState.FULLY_TIERED);
+
+        response.addPartitionsInfo()
+                .copyFrom(makePbPartitionInfo(5L, "unknown", null, 1))
+                .setPartitionState(99);
+        assertThatThrownBy(() -> ClientRpcMessageUtils.toPartitionInfos(response, -1))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("99");
     }
 
     private static PbPartitionInfo makePbPartitionInfo(

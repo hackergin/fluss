@@ -365,6 +365,10 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         return coordinatorEventManager;
     }
 
+    CompletableFuture<Void> freezePartition(long tableId, long partitionId) {
+        return partitionFreezeManager.requestFreeze(tableId, partitionId);
+    }
+
     public RebalanceManager getRebalanceManager() {
         return rebalanceManager;
     }

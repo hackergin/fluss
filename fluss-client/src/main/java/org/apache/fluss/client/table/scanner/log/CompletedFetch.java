@@ -72,12 +72,15 @@ public abstract class CompletedFetch {
     final ApiError error;
     final int sizeInBytes;
     final long highWatermark;
+    private final boolean frozenAndDrained;
+    private final long logStartOffset;
     private final long fetchOffset;
     private final long filteredEndOffset;
 
     private final boolean checkBatchCrc;
     private final Iterator<LogRecordBatch> batches;
     private final LogScannerStatus logScannerStatus;
+    private final long assignmentVersion;
     protected final LogRecordReadContext readContext;
 
     private LogRecordBatch currentBatch;
@@ -88,7 +91,6 @@ public abstract class CompletedFetch {
     private CloseableIterator<LogRecord> records;
     private int recordsRead = 0;
     private FetchException cachedFetchException;
-    private long failureAssignmentVersion;
     private boolean recordReadFailed;
     private long nextFetchOffset;
     private boolean isConsumed = false;
@@ -101,9 +103,12 @@ public abstract class CompletedFetch {
             ApiError error,
             int sizeInBytes,
             long highWatermark,
+            boolean frozenAndDrained,
+            long logStartOffset,
             Iterator<LogRecordBatch> batches,
             LogRecordReadContext readContext,
             LogScannerStatus logScannerStatus,
+            long assignmentVersion,
             boolean checkCrcs,
             long fetchOffset,
             long filteredEndOffset) {
@@ -112,10 +117,13 @@ public abstract class CompletedFetch {
         this.error = error;
         this.sizeInBytes = sizeInBytes;
         this.highWatermark = highWatermark;
+        this.frozenAndDrained = frozenAndDrained;
+        this.logStartOffset = logStartOffset;
         this.batches = batches;
         this.readContext = readContext;
         this.checkBatchCrc = checkCrcs && !readContext.isProjectionPushDowned();
         this.logScannerStatus = logScannerStatus;
+        this.assignmentVersion = assignmentVersion;
         this.fetchOffset = fetchOffset;
         this.expectedBatchBaseOffset = fetchOffset;
         checkArgument(
@@ -200,10 +208,11 @@ public abstract class CompletedFetch {
 
     @Nullable
     Long currentScanOffset() {
-        if (cachedFetchException != null) {
-            return logScannerStatus.getBucketOffset(tableBucket, failureAssignmentVersion);
-        }
-        return logScannerStatus.getBucketOffset(tableBucket);
+        return logScannerStatus.getBucketOffset(tableBucket, assignmentVersion);
+    }
+
+    boolean isFinished() {
+        return isConsumed && frozenAndDrained && nextFetchOffset == highWatermark;
     }
 
     void setInitialized() {
@@ -481,7 +490,6 @@ public abstract class CompletedFetch {
 
     private void cacheFetchException(Exception cause) {
         cachedFetchException = asFetchException(cause);
-        failureAssignmentVersion = logScannerStatus.assignmentVersion();
     }
 
     private FetchException asFetchException(Exception cause) {
@@ -570,6 +578,11 @@ public abstract class CompletedFetch {
             nextFetchOffset = Math.max(currentBatch.nextLogOffset(), filteredEndOffset);
         } else if (filteredEndOffset != NO_FILTERED_END_OFFSET) {
             nextFetchOffset = filteredEndOffset;
+        } else if (fetchOffset == LogScanner.EARLIEST_OFFSET
+                && frozenAndDrained
+                && logStartOffset == highWatermark) {
+            // An empty page alone can also mean another bucket used the fetch byte budget.
+            nextFetchOffset = highWatermark;
         }
         drain();
     }

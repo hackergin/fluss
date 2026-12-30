@@ -34,10 +34,52 @@ class LogScannerStatusConsumerOffsetTest {
     private static final TableBucket TABLE_BUCKET = new TableBucket(1L, null, 0);
 
     @Test
+    void testDeliveredOffsetsIncludeFinishedBuckets() {
+        LogScannerStatus status = new LogScannerStatus();
+        TableBucket empty = new TableBucket(1L, null, 1);
+        status.assignScanBuckets(Collections.singletonMap(TABLE_BUCKET, 10L));
+        status.assignScanBuckets(Collections.singletonMap(empty, 0L));
+        long version = status.assignmentVersion();
+
+        status.completePoll(
+                Collections.singletonMap(empty, 0L), Collections.singleton(empty), version);
+        assertThat(status.fetchableBuckets(ignored -> true)).containsExactly(TABLE_BUCKET);
+        assertThat(status.allConsumed()).containsEntry(empty, new OffsetMetadata(0L));
+        assertThat(status.allBucketsFinished()).isFalse();
+
+        status.completePoll(
+                Collections.singletonMap(TABLE_BUCKET, 15L),
+                Collections.singleton(TABLE_BUCKET),
+                version);
+        assertThat(status.allConsumed()).containsEntry(TABLE_BUCKET, new OffsetMetadata(15L));
+        assertThat(status.allBucketsFinished()).isTrue();
+
+        status.unassignScanBuckets(Collections.singletonList(empty));
+        assertThat(status.allBucketsFinished()).isTrue();
+        status.assignScanBuckets(Collections.singletonMap(TABLE_BUCKET, 0L));
+        assertThat(status.allBucketsFinished()).isFalse();
+    }
+
+    @Test
+    void testOldPollCannotAdvanceOrFinishNewSubscription() {
+        LogScannerStatus status = new LogScannerStatus();
+        status.assignScanBuckets(Collections.singletonMap(TABLE_BUCKET, 0L));
+        long version = status.assignmentVersion();
+        status.assignScanBuckets(Collections.singletonMap(TABLE_BUCKET, 0L));
+        status.completePoll(
+                Collections.singletonMap(TABLE_BUCKET, 15L),
+                Collections.singleton(TABLE_BUCKET),
+                version);
+        assertThat(status.getBucketOffset(TABLE_BUCKET)).isZero();
+        assertThat(status.fetchableBuckets(ignored -> true)).containsExactly(TABLE_BUCKET);
+    }
+
+    @Test
     void testCommittedOffsetBecomesFetchableAndCommittable() {
         LogScannerStatus status = new LogScannerStatus();
         status.assignFromCommittedOffset(TABLE_BUCKET);
 
+        assertThat(status.allConsumed()).isEmpty();
         assertThat(status.missingCommittedOffsets()).containsExactly(TABLE_BUCKET);
         assertThat(status.fetchableBuckets(ignored -> true)).isEmpty();
 
@@ -56,6 +98,7 @@ class LogScannerStatusConsumerOffsetTest {
         earliest.assignFromCommittedOffset(TABLE_BUCKET);
         earliest.resolveCommittedOffsets(Collections.emptyMap(), ConsumerOffsetReset.EARLIEST);
         assertThat(earliest.getBucketOffset(TABLE_BUCKET)).isEqualTo(LogScanner.EARLIEST_OFFSET);
+        assertThat(earliest.allConsumed()).isEmpty();
 
         LogScannerStatus latest = new LogScannerStatus();
         latest.assignFromCommittedOffset(TABLE_BUCKET);

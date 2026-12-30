@@ -416,4 +416,9 @@ public class TestAdminAdapter implements Admin {
             String groupId, Set<TableBucket> buckets) {
         throw new UnsupportedOperationException("Not implemented in TestAdminAdapter");
     }
+
+    @Override
+    public CompletableFuture<Void> freezePartition(TablePath tablePath, long partitionId) {
+        throw new UnsupportedOperationException("Not implemented in TestAdminAdapter");
+    }
 }

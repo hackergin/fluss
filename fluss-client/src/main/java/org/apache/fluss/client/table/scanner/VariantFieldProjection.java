@@ -231,6 +231,6 @@ public final class VariantFieldProjection {
                 offsets.put(bucket, offset);
             }
         }
-        return new ScanRecords(records, offsets);
+        return new ScanRecords(records, offsets, source.finishedBuckets());
     }
 }

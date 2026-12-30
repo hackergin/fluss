@@ -23,6 +23,7 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.utils.AbstractIterator;
 
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -45,8 +46,27 @@ public class TypedScanRecords<T> implements Iterable<TypedScanRecord<T>> {
 
     private final Map<TableBucket, List<TypedScanRecord<T>>> records;
 
+    private final Set<TableBucket> finishedBuckets;
+
     public TypedScanRecords(Map<TableBucket, List<TypedScanRecord<T>>> records) {
+        this(records, Collections.emptySet());
+    }
+
+    TypedScanRecords(
+            Map<TableBucket, List<TypedScanRecord<T>>> records, Set<TableBucket> finishedBuckets) {
         this.records = records;
+        this.finishedBuckets =
+                finishedBuckets.isEmpty()
+                        ? Collections.emptySet()
+                        : Collections.unmodifiableSet(new HashSet<>(finishedBuckets));
+    }
+
+    /**
+     * Returns the buckets that finished in this poll, even if no records were returned. See {@link
+     * ScanRecords#finishedBuckets()}.
+     */
+    public Set<TableBucket> finishedBuckets() {
+        return finishedBuckets;
     }
 
     /**

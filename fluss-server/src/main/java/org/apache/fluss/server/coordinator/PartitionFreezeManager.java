@@ -17,6 +17,9 @@
 
 package org.apache.fluss.server.coordinator;
 
+import org.apache.fluss.exception.InvalidPartitionException;
+import org.apache.fluss.exception.NotCoordinatorLeaderException;
+import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.metadata.PartitionState;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
@@ -28,6 +31,7 @@ import org.apache.fluss.server.coordinator.event.EventManager;
 import org.apache.fluss.server.coordinator.event.NotifyLeaderAndIsrRequestContext;
 import org.apache.fluss.server.coordinator.event.NotifyLeaderAndIsrResponseReceivedEvent;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrResultForBucket;
+import org.apache.fluss.server.metadata.SystemTables;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
@@ -56,6 +60,7 @@ import java.util.concurrent.ScheduledFuture;
 
 import static java.util.concurrent.CompletableFuture.completedFuture;
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
+import static org.apache.fluss.utils.concurrent.FutureUtils.completedExceptionally;
 import static org.apache.fluss.utils.function.FunctionUtils.uncheckedFunction;
 
 /**
@@ -117,21 +122,76 @@ public class PartitionFreezeManager implements AutoCloseable {
                         FREEZE_RETRY_INTERVAL_MS);
     }
 
+    /** Records a user freeze on the coordinator event thread without scheduling a drop. */
+    void freezePartition(long tableId, long partitionId) {
+        if (closed) {
+            throw new NotCoordinatorLeaderException("Coordinator is no longer active.");
+        }
+        TableInfo table = context.getTableInfoById(tableId);
+        PhysicalTablePath path = context.getPhysicalTablePath(partitionId).orElse(null);
+        TablePartition partition = new TablePartition(tableId, partitionId);
+        if (table == null
+                || path == null
+                || !table.getTablePath().equals(path.getTablePath())
+                || context.isTableQueuedForDeletion(tableId)
+                || context.isPartitionQueuedForDeletion(partition)) {
+            throw unknownPartition(partition);
+        }
+        if (!table.isPartitioned()
+                || table.isIndexTable()
+                || SystemTables.isSystemTable(path.getTablePath())
+                || HISTORICAL_PARTITION_VALUE.equals(path.getPartitionName())) {
+            throw new InvalidPartitionException("Only regular partitions support freezing.");
+        }
+        Optional<PartitionRegistration> stored;
+        try {
+            stored = persistFreeze(path, partition);
+        } catch (RuntimeException failure) {
+            // A manual request has no periodic discovery pass to pick up a lost ZooKeeper reply.
+            stored =
+                    metadataManager
+                            .getOptionalPartitionRegistration(
+                                    path.getTablePath(), path.getPartitionName())
+                            .filter(reg -> reg.toTablePartition().equals(partition))
+                            .filter(PartitionRegistration::isFreezeRequested);
+            if (!stored.isPresent()) {
+                throw failure;
+            }
+        }
+        // Check the durable identity first. The context may still contain a dropped partition.
+        PartitionRegistration registration = stored.orElseThrow(() -> unknownPartition(partition));
+        if (!context.isPartitionFrozen(partitionId)) {
+            startFreeze(path, registration);
+        }
+    }
+
+    private static PartitionNotExistException unknownPartition(TablePartition partition) {
+        return new PartitionNotExistException("Unknown partition " + partition);
+    }
+
     /** Freezes an expired partition, or deletes it if this scan finds it fully tiered. */
     public void requestDrop(TablePath tablePath, long tableId, String partitionName) {
         PhysicalTablePath path = PhysicalTablePath.of(tablePath, partitionName);
         enqueue(() -> handleExpiredPartition(path, tableId));
     }
 
-    private void enqueue(Runnable action) {
-        if (!closed) {
-            eventManager.put(
-                    new AccessContextEvent<Void>(
-                            ignored -> {
-                                action.run();
-                                return null;
-                            }));
+    CompletableFuture<Void> requestFreeze(long tableId, long partitionId) {
+        return enqueue(() -> freezePartition(tableId, partitionId));
+    }
+
+    private CompletableFuture<Void> enqueue(Runnable action) {
+        if (closed) {
+            return completedExceptionally(
+                    new NotCoordinatorLeaderException("Coordinator is no longer active."));
         }
+        AccessContextEvent<Void> event =
+                new AccessContextEvent<>(
+                        ignored -> {
+                            action.run();
+                            return null;
+                        });
+        eventManager.put(event);
+        return event.getResultFuture();
     }
 
     private void handleExpiredPartition(PhysicalTablePath path, long tableId) {

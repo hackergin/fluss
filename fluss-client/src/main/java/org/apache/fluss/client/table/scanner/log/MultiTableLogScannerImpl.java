@@ -410,6 +410,6 @@ public class MultiTableLogScannerImpl extends AbstractLogScanner<MultiTableRecor
                         new MultiTableRecord(tablePath, tableId, schemaId, schema, scanRecord));
             }
         }
-        return builder.build();
+        return builder.build(scanRecords.finishedBuckets());
     }
 }

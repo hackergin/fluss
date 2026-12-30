@@ -286,7 +286,9 @@ class VariantFieldProjectionTest {
                 projection.project(
                         new ScanRecords(
                                 Collections.singletonMap(bucket, Collections.singletonList(record)),
-                                offsets));
+                                offsets,
+                                Collections.singleton(progressOnly)));
+        assertThat(result.finishedBuckets()).containsExactly(progressOnly);
         ScanRecord projected = result.records(bucket).get(0);
         assertThat(projected.getTableId()).isEqualTo(7);
         assertThat(projected.getSchemaId()).isEqualTo(2);

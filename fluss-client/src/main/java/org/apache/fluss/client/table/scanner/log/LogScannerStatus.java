@@ -38,6 +38,7 @@ import java.util.function.Predicate;
 import static org.apache.fluss.client.table.scanner.log.BucketScanStatus.FetchState.AWAITING_COMMITTED_OFFSET;
 import static org.apache.fluss.client.table.scanner.log.BucketScanStatus.FetchState.AWAITING_RESET;
 import static org.apache.fluss.client.table.scanner.log.BucketScanStatus.FetchState.FETCHING;
+import static org.apache.fluss.client.table.scanner.log.BucketScanStatus.FetchState.FINISHED;
 
 /** The status of a {@link LogScanner}. */
 @ThreadSafe
@@ -85,8 +86,31 @@ public class LogScannerStatus {
         bucketStatus(tableBucket).setHighWatermark(highWatermark);
     }
 
-    synchronized void updateOffset(TableBucket tableBucket, long offset) {
-        bucketStatus(tableBucket).setOffset(offset);
+    /** Publishes delivered offsets and completions together, ignoring replaced subscriptions. */
+    synchronized void completePoll(
+            Map<TableBucket, Long> offsets, Set<TableBucket> finished, long pollVersion) {
+        for (Map.Entry<TableBucket, Long> entry : offsets.entrySet()) {
+            TableBucket bucket = entry.getKey();
+            BucketScanStatus status = bucketStatus(bucket);
+            if (status != null
+                    && status.state() == FETCHING
+                    && status.assignmentVersion() <= pollVersion
+                    && entry.getValue() >= status.getOffset()) {
+                status.setOffset(entry.getValue());
+                if (finished.contains(bucket)) {
+                    status.finish();
+                }
+            }
+        }
+    }
+
+    synchronized boolean allBucketsFinished() {
+        for (BucketScanStatus status : bucketStatusMap.bucketStatusMap().values()) {
+            if (status.state() != FINISHED) {
+                return false;
+            }
+        }
+        return bucketStatusMap.size() > 0;
     }
 
     synchronized long recordsLag() {
@@ -193,7 +217,8 @@ public class LogScannerStatus {
         Map<TableBucket, OffsetMetadata> offsets = new LinkedHashMap<>();
         bucketStatusMap.forEach(
                 (tableBucket, status) -> {
-                    if (status.state() == FETCHING && status.getOffset() >= 0) {
+                    if ((status.state() == FETCHING || status.state() == FINISHED)
+                            && status.getOffset() >= 0) {
                         offsets.put(tableBucket, new OffsetMetadata(status.getOffset()));
                     }
                 });

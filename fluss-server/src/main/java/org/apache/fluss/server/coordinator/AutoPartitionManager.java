@@ -680,15 +680,11 @@ public class AutoPartitionManager implements AutoCloseable {
         while (dropIterator.hasNext()) {
             String partitionName = dropIterator.next();
             try {
-                if (!metadataManager.dropPartition(
+                metadataManager.dropPartition(
                         tableInfo,
                         ResolvedPartitionSpec.fromPartitionName(
                                 tableInfo.getPartitionKeys(), partitionName),
-                        /* ignoreIfNotExists= */ true,
-                        /* skipFrozen= */ true)) {
-                    deletionFailed = true;
-                    continue;
-                }
+                        /* ignoreIfNotExists= */ true);
             } catch (Exception e) {
                 LOG.warn(
                         "Auto partitioning failed to delete partition {} for table [{}].",

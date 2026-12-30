@@ -334,6 +334,7 @@ impl PartitionInfo {
             partition_spec: self.partition_spec.to_pb(),
             remote_data_dir: None,
             bucket_count: (self.bucket_count > 0).then_some(self.bucket_count),
+            partition_state: None,
         }
     }
 

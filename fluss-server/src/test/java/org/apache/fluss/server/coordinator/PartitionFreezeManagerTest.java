@@ -23,6 +23,7 @@ import org.apache.fluss.config.AutoPartitionTimeUnit;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.NetworkException;
+import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PartitionState;
 import org.apache.fluss.metadata.PhysicalTablePath;
@@ -85,6 +86,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Exercises task recovery, aggregation and stale callbacks with real ZooKeeper metadata. */
 class PartitionFreezeManagerTest {
@@ -104,6 +106,43 @@ class PartitionFreezeManagerTest {
     @AfterEach
     void cleanup() {
         ZK.getCustomExtension().cleanupRoot();
+    }
+
+    @Test
+    void testManualFreezePrimaryKeyPartition() throws Exception {
+        try (Fixture f = new Fixture(1, Runnable::run, false, true)) {
+            f.manager.freezePartition(1, f.partitionId);
+            assertThat(f.registration().getPartitionState()).isEqualTo(PartitionState.FREEZING);
+            assertThat(f.channel.requests).hasSize(1);
+            f.reply(0, 0L);
+            assertThat(f.registration().getPartitionState()).isEqualTo(PartitionState.FROZEN);
+        }
+    }
+
+    @Test
+    void testManualFreezeAdvancesLakePartitionToFullyTieredAndSurvivesRecovery() throws Exception {
+        Queue<Runnable> reads = new ArrayDeque<>();
+        try (Fixture f = new Fixture(1, reads::add)) {
+            f.manager.freezePartition(1, f.partitionId);
+            assertThat(f.registration().getPartitionState()).isEqualTo(PartitionState.FREEZING);
+            f.storeLakeOffset(120L);
+            f.reply(0, 120L);
+            assertThat(f.registration().getPartitionState()).isEqualTo(PartitionState.FROZEN);
+            assertThat(reads).hasSize(1);
+
+            f.completeLakeRead(reads);
+            assertThat(reads).isEmpty();
+            assertThat(f.registration().getPartitionState()).isEqualTo(PartitionState.FULLY_TIERED);
+            assertThat(f.exists()).isTrue();
+
+            assertThat(
+                            f.manager.registerFrozenPartition(
+                                    PhysicalTablePath.of(f.path, PARTITION_NAME), f.registration()))
+                    .isFalse();
+            f.manager.processPendingFreezes();
+            assertThat(f.channel.requests).hasSize(1);
+            assertThat(f.context.isPartitionFrozen(f.partitionId)).isTrue();
+        }
     }
 
     @Test
@@ -132,6 +171,68 @@ class PartitionFreezeManagerTest {
     }
 
     @Test
+    void testDirectRetentionCanExpireManuallyFrozenPartitionWithoutLake() throws Exception {
+        try (Fixture f = new Fixture(1, Runnable::run, false)) {
+            f.manager.freezePartition(1, f.partitionId);
+            f.reply(0, 1L);
+            assertThat(f.registration().getPartitionState()).isEqualTo(PartitionState.FROZEN);
+
+            f.metadata.dropPartition(f.table, f.partitionSpec, true);
+            assertThat(f.exists()).isFalse();
+        }
+    }
+
+    @Test
+    void testOnlyRetentionCanDeleteAnAlreadyFrozenEmptyPartition() throws Exception {
+        try (Fixture f = new Fixture(1)) {
+            f.manager.freezePartition(1, f.partitionId);
+            f.reply(0, 0L);
+            assertThat(f.exists()).isTrue();
+            assertThat(f.registration().getPartitionState()).isEqualTo(PartitionState.FULLY_TIERED);
+
+            f.scanExpiredPartition();
+            assertThat(f.exists()).isFalse();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testRetentionScanDuringManualFreezeDoesNotScheduleDeletion(boolean loseFreezeReply)
+            throws Exception {
+        try (Fixture f = new Fixture(1)) {
+            f.manager.freezePartition(1, f.partitionId);
+            f.loseFreezeReply = loseFreezeReply;
+            f.scanExpiredPartition();
+            f.manager.freezePartition(1, f.partitionId);
+            assertThat(f.registration().getPartitionState()).isEqualTo(PartitionState.FREEZING);
+            assertThat(f.channel.requests).hasSize(1);
+            f.reply(0, 120L);
+            assertThat(f.registration().getPartitionState()).isEqualTo(PartitionState.FROZEN);
+            f.scanExpiredPartition();
+            f.commitLakeOffset(120L);
+            assertThat(f.registration().getPartitionState()).isEqualTo(PartitionState.FULLY_TIERED);
+            f.scanExpiredPartition();
+            assertThat(f.exists()).isFalse();
+            assertThat(f.channel.requests).hasSize(1);
+        }
+    }
+
+    @Test
+    void testManualFreezeKeepsInFlightRequestUntilItCompletes() throws Exception {
+        try (Fixture f = new Fixture(1)) {
+            f.manager.startup();
+            f.manager.freezePartition(1, f.partitionId);
+            f.runScheduledCheckAfter(Duration.ofMinutes(5));
+            f.manager.freezePartition(1, f.partitionId);
+            assertThat(f.channel.requests).hasSize(1);
+            f.reply(0, 0L);
+            f.manager.freezePartition(1, f.partitionId);
+            assertThat(f.channel.requests).hasSize(1);
+            assertThat(f.registration().getPartitionState()).isEqualTo(PartitionState.FULLY_TIERED);
+        }
+    }
+
+    @Test
     void testDropRequestCanBeRetriedAfterLostFreezeReply() throws Exception {
         try (Fixture f = new Fixture(1)) {
             f.loseFreezeReply = true;
@@ -145,6 +246,20 @@ class PartitionFreezeManagerTest {
             assertThat(f.channel.requests).hasSize(1);
             assertThat(f.channel.requests.get(0).getNotifyBucketsLeaderReqAt(0).isFrozen())
                     .isTrue();
+        }
+    }
+
+    @Test
+    void testManualFreezeRecoversAfterLostZooKeeperReply() throws Exception {
+        try (Fixture f = new Fixture(1)) {
+            f.loseFreezeReply = true;
+            f.manager.freezePartition(1, f.partitionId);
+            assertThat(f.registration().getPartitionState()).isEqualTo(PartitionState.FREEZING);
+            assertThat(f.context.isPartitionFrozen(f.partitionId)).isTrue();
+            assertThat(f.channel.requests).hasSize(1);
+            f.reply(0, 0L);
+            assertThat(f.exists()).isTrue();
+            assertThat(f.registration().getPartitionState()).isEqualTo(PartitionState.FULLY_TIERED);
         }
     }
 
@@ -272,6 +387,23 @@ class PartitionFreezeManagerTest {
     }
 
     @Test
+    void testRepeatedManualFreezeChecksIdentityEvenIfContextIsStale() throws Exception {
+        try (Fixture f = new Fixture(1)) {
+            f.manager.freezePartition(1, f.partitionId);
+            f.reply(0, 0L);
+            // The ZooKeeper notification for a same-name replacement is still in flight.
+            zk.updatePartitionRegistration(
+                    f.path,
+                    PARTITION_NAME,
+                    new PartitionRegistration(1, f.partitionId + 1, "/dir", 1));
+            assertThatThrownBy(() -> f.manager.freezePartition(1, f.partitionId))
+                    .isInstanceOf(PartitionNotExistException.class);
+            assertThat(f.registration().isFreezeRequested()).isFalse();
+            assertThat(f.channel.requests).hasSize(1);
+        }
+    }
+
+    @Test
     void testStaleIdentityCannotFreezeOrDeleteReplacement() throws Exception {
         try (Fixture f = new Fixture(1)) {
             f.scanExpiredPartition();
@@ -347,6 +479,15 @@ class PartitionFreezeManagerTest {
         }
 
         private Fixture(int buckets, Executor ioExecutor) throws Exception {
+            this(buckets, ioExecutor, true);
+        }
+
+        private Fixture(int buckets, Executor ioExecutor, boolean lakeEnabled) throws Exception {
+            this(buckets, ioExecutor, lakeEnabled, false);
+        }
+
+        private Fixture(int buckets, Executor ioExecutor, boolean lakeEnabled, boolean primaryKey)
+                throws Exception {
             this.ioExecutor = ioExecutor;
             ZkEpoch epoch = zk.fenceBecomeCoordinatorLeader("test");
             context = new CoordinatorContext(epoch);
@@ -374,13 +515,16 @@ class PartitionFreezeManagerTest {
                             return stored;
                         }
                     };
+            Schema.Builder schemaBuilder =
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT())
+                            .column("dt", DataTypes.STRING());
+            if (primaryKey) {
+                schemaBuilder.primaryKey("id", "dt");
+            }
             TableDescriptor descriptor =
                     TableDescriptor.builder()
-                            .schema(
-                                    Schema.newBuilder()
-                                            .column("id", DataTypes.INT())
-                                            .column("dt", DataTypes.STRING())
-                                            .build())
+                            .schema(schemaBuilder.build())
                             .distributedBy(buckets)
                             .partitionedBy("dt")
                             .property(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, true)
@@ -390,7 +534,7 @@ class PartitionFreezeManagerTest {
                                     AutoPartitionTimeUnit.HOUR)
                             .property(ConfigOptions.TABLE_AUTO_PARTITION_TIMEZONE, "UTC")
                             .property(ConfigOptions.TABLE_AUTO_PARTITION_NUM_RETENTION, 1)
-                            .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                            .property(ConfigOptions.TABLE_DATALAKE_ENABLED, lakeEnabled)
                             .build();
             zk.registerFirstSchema(path, descriptor.getSchema());
             zk.registerTable(path, TableRegistration.newTable(1, "/dir", descriptor), false);

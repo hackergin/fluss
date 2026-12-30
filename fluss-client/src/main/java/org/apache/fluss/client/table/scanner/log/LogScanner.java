@@ -61,6 +61,9 @@ public interface LogScanner extends AutoCloseable {
      * cached in memory, scanner will start either from the earliest offset or from the latest
      * offset for each bucket according to the policy.
      *
+     * <p>Only a successful poll advances consumed positions. Check {@link
+     * ScanRecords#finishedBuckets()} even when no records are returned.
+     *
      * <p>The timeout is shared by committed-offset lookup and waiting for fetched records.
      *
      * @param timeout the timeout to poll.

@@ -23,6 +23,8 @@ import javax.annotation.Nullable;
 
 import java.util.Objects;
 
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
+
 /**
  * Information of a partition metadata, includes partition id (unique identifier of the partition),
  * partition name, remote data dir for partitioned data storage, etc.
@@ -42,15 +44,33 @@ public class PartitionInfo {
      */
     private final int bucketCount;
 
+    private final PartitionState partitionState;
+
     public PartitionInfo(
             long partitionId,
             ResolvedPartitionSpec partitionSpec,
             @Nullable String remoteDataDir,
             int bucketCount) {
+        this(partitionId, partitionSpec, remoteDataDir, bucketCount, PartitionState.ACTIVE);
+    }
+
+    /** Creates partition metadata with the observed lifecycle state. */
+    public PartitionInfo(
+            long partitionId,
+            ResolvedPartitionSpec partitionSpec,
+            @Nullable String remoteDataDir,
+            int bucketCount,
+            PartitionState partitionState) {
         this.partitionId = partitionId;
         this.partitionSpec = partitionSpec;
         this.remoteDataDir = remoteDataDir;
         this.bucketCount = bucketCount;
+        this.partitionState = checkNotNull(partitionState);
+    }
+
+    /** Returns the state at listing time, or {@link PartitionState#ACTIVE} for older servers. */
+    public PartitionState getPartitionState() {
+        return partitionState;
     }
 
     /** Get the partition id. The id is globally unique in the Fluss cluster. */
@@ -110,12 +130,13 @@ public class PartitionInfo {
         return partitionId == that.partitionId
                 && Objects.equals(partitionSpec, that.partitionSpec)
                 && Objects.equals(remoteDataDir, that.remoteDataDir)
-                && bucketCount == that.bucketCount;
+                && bucketCount == that.bucketCount
+                && partitionState == that.partitionState;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(partitionId, partitionSpec, remoteDataDir, bucketCount);
+        return Objects.hash(partitionId, partitionSpec, remoteDataDir, bucketCount, partitionState);
     }
 
     @Override
@@ -129,6 +150,8 @@ public class PartitionInfo {
                 + remoteDataDir
                 + ", bucketCount="
                 + bucketCount
+                + ", partitionState="
+                + partitionState
                 + '}';
     }
 }

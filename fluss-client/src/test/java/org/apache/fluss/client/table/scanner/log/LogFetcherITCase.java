@@ -338,6 +338,10 @@ public class LogFetcherITCase extends ClientToServerITCaseBase {
                         Duration.ofMinutes(1),
                         () -> assertThat(fairFetcher.hasAvailableFetches()).isTrue());
                 ScanRecords records = fairFetcher.collectFetch();
+                status.completePoll(
+                        records.consumedUpToOffsets(),
+                        records.finishedBuckets(),
+                        status.assignmentVersion());
                 TableBucket winner = expectedWinners[round];
                 TableBucket loser = winner.equals(middleBucket) ? trailingBucket : middleBucket;
                 assertThat(records.records(winner)).hasSize(DATA1.size());

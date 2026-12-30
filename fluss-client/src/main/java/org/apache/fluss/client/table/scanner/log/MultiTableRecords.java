@@ -28,6 +28,7 @@ import javax.annotation.Nullable;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -45,17 +46,33 @@ import java.util.Set;
 public class MultiTableRecords implements Iterable<MultiTableRecord> {
 
     public static final MultiTableRecords EMPTY =
-            new MultiTableRecords(Collections.emptyMap(), Collections.emptyMap());
+            new MultiTableRecords(
+                    Collections.emptyMap(), Collections.emptyMap(), Collections.emptySet());
 
     private final Map<TablePath, Map<TableBucket, List<MultiTableRecord>>> records;
 
     private final Map<TableBucket, Long> consumedUpToOffsets;
 
+    private final Set<TableBucket> finishedBuckets;
+
     MultiTableRecords(
             Map<TablePath, Map<TableBucket, List<MultiTableRecord>>> records,
-            Map<TableBucket, Long> consumedUpToOffsets) {
+            Map<TableBucket, Long> consumedUpToOffsets,
+            Set<TableBucket> finishedBuckets) {
         this.records = records;
         this.consumedUpToOffsets = consumedUpToOffsets;
+        this.finishedBuckets =
+                finishedBuckets.isEmpty()
+                        ? Collections.emptySet()
+                        : Collections.unmodifiableSet(new HashSet<>(finishedBuckets));
+    }
+
+    /**
+     * Returns the buckets that finished in this poll, even if no records were returned. See {@link
+     * ScanRecords#finishedBuckets()}.
+     */
+    public Set<TableBucket> finishedBuckets() {
+        return finishedBuckets;
     }
 
     /** All tables with records or scanner progress in this result set. */
@@ -122,7 +139,7 @@ public class MultiTableRecords implements Iterable<MultiTableRecord> {
      * a bucket returns no materialized records but advances its consumed offset.
      */
     public boolean hasProgress() {
-        return count() > 0 || !consumedUpToOffsets.isEmpty();
+        return !consumedUpToOffsets.isEmpty() || !finishedBuckets.isEmpty() || count() > 0;
     }
 
     /**
@@ -186,10 +203,14 @@ public class MultiTableRecords implements Iterable<MultiTableRecord> {
         }
 
         public MultiTableRecords build() {
-            if (records.isEmpty() && consumedUpToOffsets.isEmpty()) {
+            return build(Collections.emptySet());
+        }
+
+        MultiTableRecords build(Set<TableBucket> finishedBuckets) {
+            if (records.isEmpty() && consumedUpToOffsets.isEmpty() && finishedBuckets.isEmpty()) {
                 return EMPTY;
             }
-            return new MultiTableRecords(records, consumedUpToOffsets);
+            return new MultiTableRecords(records, consumedUpToOffsets, finishedBuckets);
         }
     }
 

@@ -29,7 +29,7 @@ import java.util.function.Function;
  *
  * @param <T> the type of the result of the access operation
  */
-public class AccessContextEvent<T> implements CoordinatorEvent {
+public class AccessContextEvent<T> implements CoordinatorEventWithResult<T> {
 
     private final Function<CoordinatorContext, T> accessFunction;
     private final CompletableFuture<T> resultFuture;
@@ -43,6 +43,7 @@ public class AccessContextEvent<T> implements CoordinatorEvent {
         return accessFunction;
     }
 
+    @Override
     public CompletableFuture<T> getResultFuture() {
         return resultFuture;
     }

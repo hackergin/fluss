@@ -197,6 +197,9 @@ public class CommonRpcMessageUtils {
             fetchLogResultForBucket =
                     FetchLogResultForBucket.error(tb, ApiError.fromErrorMessage(respForBucket));
         } else {
+            // A missing watermark cannot establish an end. Zero is valid for an empty bucket.
+            long highWatermark =
+                    respForBucket.hasHighWatermark() ? respForBucket.getHighWatermark() : -1L;
             if (respForBucket.hasRemoteLogFetchInfo()) {
                 PbRemoteLogFetchInfo pbRlfInfo = respForBucket.getRemoteLogFetchInfo();
                 String partitionName =
@@ -230,13 +233,12 @@ public class CommonRpcMessageUtils {
                                 remoteLogSegmentList,
                                 pbRlfInfo.getFirstStartPos());
                 fetchLogResultForBucket =
-                        FetchLogResultForBucket.remote(
-                                tb, rlFetchInfo, respForBucket.getHighWatermark());
+                        FetchLogResultForBucket.remote(tb, rlFetchInfo, highWatermark);
             } else {
-                ByteBuffer recordsBuffer = toByteBuffer(respForBucket.getRecordsSlice());
                 LogRecords records =
                         respForBucket.hasRecords()
-                                ? MemoryLogRecords.pointToByteBuffer(recordsBuffer)
+                                ? MemoryLogRecords.pointToByteBuffer(
+                                        toByteBuffer(respForBucket.getRecordsSlice()))
                                 : MemoryLogRecords.EMPTY;
                 boolean hasFilteredEndOffset =
                         respForBucket.hasFilteredEndOffset()
@@ -245,14 +247,22 @@ public class CommonRpcMessageUtils {
                         FetchLogResultForBucket.records(
                                 tb,
                                 records,
-                                respForBucket.getHighWatermark(),
+                                highWatermark,
                                 hasFilteredEndOffset ? respForBucket.getFilteredEndOffset() : -1L,
                                 respForBucket.hasMinRetainOffset()
                                         ? respForBucket.getMinRetainOffset()
                                         : -1L);
             }
+            if (highWatermark >= 0
+                    && respForBucket.hasFrozenAndDrained()
+                    && respForBucket.isFrozenAndDrained()
+                    && respForBucket.hasLogStartOffset()
+                    && respForBucket.getLogStartOffset() >= 0) {
+                fetchLogResultForBucket =
+                        fetchLogResultForBucket.asFrozenAndDrained(
+                                respForBucket.getLogStartOffset());
+            }
         }
-
         return fetchLogResultForBucket;
     }
 

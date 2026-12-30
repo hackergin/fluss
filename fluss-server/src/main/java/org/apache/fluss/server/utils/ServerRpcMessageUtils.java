@@ -1254,9 +1254,14 @@ public class ServerRpcMessageUtils {
             } else {
                 fetchLogRespForBucket
                         .setHighWatermark(bucketResult.getHighWatermark())
-                        // TODO: set log start offset here if we support log clean.
-                        .setLogStartOffset(0L);
+                        .setLogStartOffset(
+                                bucketResult.isFrozenAndDrained()
+                                        ? bucketResult.getFrozenLogStartOffset()
+                                        : 0L);
 
+                if (bucketResult.isFrozenAndDrained()) {
+                    fetchLogRespForBucket.setFrozenAndDrained(true);
+                }
                 if (bucketResult.fetchFromRemote()) {
                     // set remote log fetch info.
                     RemoteLogFetchInfo rlfInfo = bucketResult.remoteLogFetchInfo();
@@ -2294,6 +2299,7 @@ public class ServerRpcMessageUtils {
             listPartitionsResponse
                     .addPartitionsInfo()
                     .setPartitionId(partition.getPartitionId())
+                    .setPartitionState(partition.getPartitionState().getCode())
                     .setPartitionSpec(makePbPartitionSpec(spec))
                     .setRemoteDataDir(partition.getRemoteDataDir())
                     .setBucketCount(
